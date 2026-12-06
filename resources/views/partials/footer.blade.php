@@ -9,10 +9,12 @@
             <div class="lg:col-span-1">
                 <a href="{{ route('home') }}" class="flex items-center gap-3 mb-6 group">
                     @if(file_exists(public_path('images/logo.png')))
-                        <img src="{{ asset('images/logo.png') }}" alt="HJPARAM" class="h-10 w-auto brightness-200">
-                    @else
-                        <span class="text-2xl font-serif font-bold text-white tracking-wide">HJPARAM</span>
+                        <img src="{{ asset('images/logo.png') }}" alt="HJPARAM" class="h-10 w-auto brightness-200 shrink-0">
                     @endif
+                    <div class="flex flex-col justify-center">
+                        <span class="text-2xl font-extrabold text-white tracking-tight leading-none group-hover:text-blue-400 transition-colors">HJPARAM</span>
+                        <span class="text-[9px] font-semibold text-slate-400 tracking-[0.16em] uppercase mt-1">Publication</span>
+                    </div>
                 </a>
                 <p class="text-sm leading-relaxed text-slate-400 mb-6 font-light">
                     HJParam Publication is a leading global publisher of peer-reviewed, open-access journals. We are
