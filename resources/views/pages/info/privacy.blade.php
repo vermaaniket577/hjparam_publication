@@ -1,7 +1,7 @@
 @extends('layouts.web')
 
-@section('title', 'Privacy Policy | HJParam Publication')
-@section('meta_description', 'Official privacy policy of HJParam Publication. Learn how we collect, use, and protect your personal and research data.')
+@section('title', $page->meta_title ?? ($page->title ?? 'Privacy Policy') . ' | HJParam Publication')
+@section('meta_description', $page->meta_description ?? 'Official privacy policy of HJParam Publication. Learn how we collect, use, and protect your personal and research data.')
 
 @section('content')
     <div class="bg-slate-50 min-h-screen py-20 font-sans">
@@ -70,6 +70,7 @@
                                     class="inline-block text-[10px] font-black uppercase tracking-widest text-white border-b border-blue-400 pb-0.5 hover:text-blue-200 transition-colors">Contact
                                     DPO</a>
                             </div>
+                            @endif
                         </div>
                     </div>
 
@@ -77,6 +78,11 @@
                     <div class="lg:col-span-3">
                         <div
                             class="bg-white rounded-[2.5rem] shadow-2xl shadow-slate-200/50 border border-slate-100 overflow-hidden">
+                            @if(isset($page) && !empty(trim(strip_tags($page->content ?? ''))))
+                                <div class="p-10 md:p-16 prose prose-slate prose-lg max-w-none text-slate-600 leading-relaxed">
+                                    {!! $page->content !!}
+                                </div>
+                            @else
                             <div class="p-10 md:p-16 space-y-16">
 
                                 <!-- Introduction -->
@@ -362,7 +368,7 @@
                                             <p class="text-slate-500 text-sm mb-4 leading-relaxed font-medium">For GDPR
                                                 enquiries or data deletion requests, please contact our dedicated Data
                                                 Protection Officer.</p>
-                                            <div class="flex flex-wrap gap-4">
+                                            <div class="flex flex-wrap items-center gap-6">
                                                 <a href="mailto:privacy@hjparam.com"
                                                     class="text-sm font-black text-blue-600 uppercase tracking-widest hover:text-blue-800 flex items-center gap-2">
                                                     privacy@hjparam.com
@@ -371,12 +377,17 @@
                                                         <path d="M17 8l4 4m0 0l-4 4m4-4H3" stroke-width="2.5" />
                                                     </svg>
                                                 </a>
+                                                <a href="{{ route('delete-account') }}"
+                                                    class="text-sm font-black text-red-600 uppercase tracking-widest hover:text-red-800">
+                                                    Delete Account &rarr;
+                                                </a>
                                             </div>
                                         </div>
                                     </div>
                                 </section>
 
                             </div>
+                            @endif
                         </div>
 
                         <div

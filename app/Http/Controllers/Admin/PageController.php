@@ -14,6 +14,8 @@ class PageController extends Controller
      */
     public function index(Request $request)
     {
+        Page::ensureLegalPagesExist();
+
         $category = $request->query('category', 'all');
 
         $query = Page::orderBy('category')->orderBy('sort_order');
@@ -23,8 +25,13 @@ class PageController extends Controller
         }
 
         $pages = $query->paginate(20);
+        $legalPages = Page::where('category', 'info')
+            ->whereIn('slug', ['privacy', 'terms', 'delete-account'])
+            ->orderBy('sort_order')
+            ->get()
+            ->keyBy('slug');
 
-        return view('admin.pages.index', compact('pages', 'category'));
+        return view('admin.pages.index', compact('pages', 'category', 'legalPages'));
     }
 
     /**
@@ -46,6 +53,8 @@ class PageController extends Controller
             'category' => 'required|string|in:info,author,initiatives,about,policies',
             'sort_order' => 'integer|min:0',
             'content' => 'nullable|string',
+            'meta_title' => 'nullable|string|max:255',
+            'meta_description' => 'nullable|string|max:500',
             'active' => 'boolean',
         ]);
 
@@ -81,6 +90,8 @@ class PageController extends Controller
             'category' => 'required|string|in:info,author,initiatives,about,policies',
             'sort_order' => 'integer|min:0',
             'content' => 'nullable|string',
+            'meta_title' => 'nullable|string|max:255',
+            'meta_description' => 'nullable|string|max:500',
             'active' => 'boolean',
         ]);
 

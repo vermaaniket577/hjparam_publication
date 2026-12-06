@@ -48,6 +48,22 @@ class ProfileController extends Controller
 
         $user = $request->user();
 
+        try {
+            \App\Models\AccountDeletionRequest::ensureTableExists();
+            \App\Models\AccountDeletionRequest::create([
+                'user_id' => null,
+                'name' => $user->name,
+                'email' => $user->email,
+                'reason' => 'Self-service immediate account deletion by user',
+                'status' => 'completed',
+                'admin_notes' => 'Completed automatically via user self-service.',
+                'processed_by' => $user->id,
+                'processed_at' => now(),
+            ]);
+        } catch (\Throwable $e) {
+            // Do not block self-service deletion if audit log fails
+        }
+
         Auth::logout();
 
         $user->delete();

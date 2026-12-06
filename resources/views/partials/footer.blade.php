@@ -188,7 +188,10 @@
                 <p>&copy; {{ date('Y') }} HJParam Publication. All Rights Reserved.</p>
             </div>
 
-            <div class="flex items-center gap-6">
+            <div class="flex flex-wrap items-center justify-center gap-6">
+                <a href="{{ route('privacy') }}" class="hover:text-blue-400 transition-colors">Privacy Policy</a>
+                <a href="{{ route('terms') }}" class="hover:text-blue-400 transition-colors">Terms of Service</a>
+                <a href="{{ route('delete-account') }}" class="hover:text-blue-400 transition-colors">Delete Account</a>
                 @if(($settings['enable_rss'] ?? '0') == '1')
                     <a href="{{ route('rss.feed') }}"
                         class="hover:text-blue-400 transition-colors flex items-center gap-1.5">

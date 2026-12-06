@@ -50,6 +50,12 @@ Route::get('/topics/{slug}', [\App\Http\Controllers\PageController::class, 'show
 
 Route::get('/info/{slug}', [\App\Http\Controllers\PageController::class, 'show'])->defaults('category', 'info')->name('info.page');
 
+// Direct Legal & Account Deletion Pages
+Route::get('/privacy', [\App\Http\Controllers\PageController::class, 'show'])->defaults('category', 'info')->defaults('slug', 'privacy')->name('privacy');
+Route::get('/terms', [\App\Http\Controllers\PageController::class, 'show'])->defaults('category', 'info')->defaults('slug', 'terms')->name('terms');
+Route::get('/delete-account', [\App\Http\Controllers\PageController::class, 'show'])->defaults('category', 'info')->defaults('slug', 'delete-account')->name('delete-account');
+Route::post('/delete-account', [\App\Http\Controllers\Public\ContactController::class, 'storeDeletionRequest'])->name('delete-account.store');
+
 Route::get('/author/guidelines', [\App\Http\Controllers\PageController::class, 'guidelines'])->name('author.guidelines');
 Route::get('/author/submit', [SubmissionController::class, 'create'])->middleware('auth')->name('author.submit');
 
@@ -288,6 +294,10 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     Route::resource('contacts', \App\Http\Controllers\Admin\ContactController::class)->names('contact-messages')->only(['index', 'show', 'destroy']);
     Route::post('contacts/{contactMessage}/accept', [\App\Http\Controllers\Admin\ContactController::class, 'acceptApplication'])->name('admin.contact-messages.accept');
     Route::get('contact-messages-alias', fn() => redirect()->route('admin.contact-messages.index'))->name('contacts.index');
+    Route::get('account-deletions', [\App\Http\Controllers\Admin\AccountDeletionController::class, 'index'])->name('account-deletions.index');
+    Route::post('account-deletions/{accountDeletion}/approve', [\App\Http\Controllers\Admin\AccountDeletionController::class, 'approve'])->name('account-deletions.approve');
+    Route::post('account-deletions/{accountDeletion}/reject', [\App\Http\Controllers\Admin\AccountDeletionController::class, 'reject'])->name('account-deletions.reject');
+    Route::delete('account-deletions/{accountDeletion}', [\App\Http\Controllers\Admin\AccountDeletionController::class, 'destroy'])->name('account-deletions.destroy');
     Route::resource('subscriptions', \App\Http\Controllers\Admin\SubscriptionController::class)->only(['index', 'update', 'destroy']);
 
     // System Migration Runner Helper

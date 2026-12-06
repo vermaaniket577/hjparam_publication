@@ -96,6 +96,19 @@ class PageController extends Controller
         // 1. Check for specific static view first (Highest priority/design)
         $viewName = "pages.{$category}" . ($slug ? ".{$slug}" : ".index");
         if (view()->exists($viewName)) {
+            if ($category === 'info' && in_array($slug, ['privacy', 'terms', 'delete-account'])) {
+                \App\Models\Page::ensureLegalPagesExist();
+                $page = \App\Models\Page::where('category', 'info')
+                    ->where('slug', $slug)
+                    ->first();
+
+                if ($page && !$page->active) {
+                    abort(404);
+                }
+
+                return view($viewName, compact('page'));
+            }
+
             return view($viewName);
         }
 

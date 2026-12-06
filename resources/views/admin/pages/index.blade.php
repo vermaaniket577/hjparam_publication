@@ -8,11 +8,42 @@
             <h2 class="text-2xl font-bold text-gray-800 dark:text-white">Content Pages</h2>
             <p class="text-sm text-gray-600 dark:text-gray-400">Manage pages appearing in the main menu.</p>
         </div>
-        <a href="{{ route('admin.pages.create') }}"
-            class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded shadow">
-            + Add New Page
-        </a>
+        <div class="flex items-center gap-2">
+            <a href="{{ route('admin.account-deletions.index') }}"
+                class="bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-bold py-2 px-4 rounded shadow-sm text-sm">
+                Account Deletion Requests
+            </a>
+            <a href="{{ route('admin.pages.create') }}"
+                class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded shadow text-sm">
+                + Add New Page
+            </a>
+        </div>
     </div>
+
+    @if(isset($legalPages) && $legalPages->isNotEmpty())
+        <div class="mb-6 grid grid-cols-1 md:grid-cols-3 gap-4">
+            @foreach(['privacy' => ['url' => route('privacy'), 'path' => '/privacy'], 'terms' => ['url' => route('terms'), 'path' => '/terms'], 'delete-account' => ['url' => route('delete-account'), 'path' => '/delete-account']] as $slug => $meta)
+                @if(isset($legalPages[$slug]))
+                    @php $lp = $legalPages[$slug]; @endphp
+                    <div class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4 shadow-sm flex items-center justify-between">
+                        <div>
+                            <div class="flex items-center gap-2">
+                                <span class="text-sm font-bold text-gray-900 dark:text-white">{{ $lp->title }}</span>
+                                <span class="px-2 py-0.5 text-[10px] font-bold rounded-full {{ $lp->active ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800' }}">
+                                    {{ $lp->active ? 'Active' : 'Hidden' }}
+                                </span>
+                            </div>
+                            <p class="text-xs text-gray-500 font-mono mt-0.5">{{ $meta['path'] }}</p>
+                        </div>
+                        <div class="flex items-center gap-2 text-xs font-semibold">
+                            <a href="{{ $meta['url'] }}" target="_blank" class="px-2.5 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg">View</a>
+                            <a href="{{ route('admin.pages.edit', $lp->id) }}" class="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg">Edit</a>
+                        </div>
+                    </div>
+                @endif
+            @endforeach
+        </div>
+    @endif
 
     <div class="bg-white dark:bg-gray-800 shadow rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
         <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
