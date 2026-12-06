@@ -73,6 +73,8 @@
                             class="hover:text-blue-400 transition-colors flex items-center gap-2">Privacy Policy</a></li>
                     <li><a href="{{ route('terms') }}"
                             class="hover:text-blue-400 transition-colors flex items-center gap-2">Terms of Service</a></li>
+                    <li><a href="{{ route('delete-account') }}"
+                            class="hover:text-blue-400 transition-colors flex items-center gap-2">Delete Account</a></li>
                 </ul>
             </div>
 
