@@ -70,7 +70,6 @@
                                     class="inline-block text-[10px] font-black uppercase tracking-widest text-white border-b border-blue-400 pb-0.5 hover:text-blue-200 transition-colors">Contact
                                     DPO</a>
                             </div>
-                            @endif
                         </div>
                     </div>
 

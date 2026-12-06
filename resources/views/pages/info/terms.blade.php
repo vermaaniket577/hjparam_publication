@@ -65,7 +65,6 @@
                                     <a href="{{ route('delete-account') }}" class="block hover:text-white underline">Account Deletion</a>
                                 </div>
                             </div>
-                            @endif
                         </div>
                     </div>
 
