@@ -231,6 +231,7 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     // Journal Volumes & Issues Management
     Route::get('journals/{journal}/volumes', [\App\Http\Controllers\Admin\VolumeController::class, 'index'])->name('journals.volumes.index');
     Route::post('journals/{journal}/volumes', [\App\Http\Controllers\Admin\VolumeController::class, 'store'])->name('journals.volumes.store');
+    Route::put('journals/{journal}/volumes/{volume}', [\App\Http\Controllers\Admin\VolumeController::class, 'update'])->name('journals.volumes.update');
     Route::delete('journals/{journal}/volumes/{volume}', [\App\Http\Controllers\Admin\VolumeController::class, 'destroy'])->name('journals.volumes.destroy');
     Route::post('volumes/{volume}/issues', [\App\Http\Controllers\Admin\VolumeController::class, 'storeIssue'])->name('volumes.issues.store');
     Route::delete('volumes/{volume}/issues/{issue}', [\App\Http\Controllers\Admin\VolumeController::class, 'destroyIssue'])->name('volumes.issues.destroy');

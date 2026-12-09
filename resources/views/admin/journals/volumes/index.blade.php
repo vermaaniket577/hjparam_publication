@@ -57,7 +57,7 @@
                 <div class="w-8 h-8 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center font-bold text-sm">+</div>
                 <div>
                     <h2 class="text-base font-bold text-gray-900 dark:text-white">Create Volume</h2>
-                    <p class="text-[11px] text-gray-500">e.g. Volume 1 (2026)</p>
+                    <p class="text-[11px] text-gray-500">e.g. Volume 1 ({{ date('F Y') }})</p>
                 </div>
             </div>
 
@@ -73,36 +73,14 @@
 
                 <div>
                     <label class="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-gray-400 mb-1.5">
-                        Month <span class="text-gray-400 font-normal">(Optional)</span>
+                        Month <span class="text-gray-400 font-normal">(Month Year)</span>
                     </label>
                     <select name="month"
                         class="w-full px-3.5 py-2.5 rounded-xl bg-gray-50 border border-gray-200 text-sm font-semibold text-gray-800 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 transition">
                         <option value="">-- All Year / Annual --</option>
-                        <option value="January">January</option>
-                        <option value="February">February</option>
-                        <option value="March">March</option>
-                        <option value="April">April</option>
-                        <option value="May">May</option>
-                        <option value="June">June</option>
-                        <option value="July">July</option>
-                        <option value="August">August</option>
-                        <option value="September">September</option>
-                        <option value="October">October</option>
-                        <option value="November">November</option>
-                        <option value="December">December</option>
-                        <option disabled>────── Bi-Monthly / Quarterly ──────</option>
-                        <option value="Jan - Feb">January - February</option>
-                        <option value="Mar - Apr">March - April</option>
-                        <option value="May - Jun">May - June</option>
-                        <option value="Jul - Aug">July - August</option>
-                        <option value="Sep - Oct">September - October</option>
-                        <option value="Nov - Dec">November - December</option>
-                        <option value="Jan - Mar (Q1)">Jan - Mar (Q1)</option>
-                        <option value="Apr - Jun (Q2)">Apr - Jun (Q2)</option>
-                        <option value="Jul - Sep (Q3)">Jul - Sep (Q3)</option>
-                        <option value="Oct - Dec (Q4)">Oct - Dec (Q4)</option>
-                        <option value="Jan - Jun">January - June (Bi-Annual)</option>
-                        <option value="Jul - Dec">July - December (Bi-Annual)</option>
+                        @foreach(['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'] as $m)
+                            <option value="{{ $m }}" {{ old('month') === $m ? 'selected' : '' }}>{{ $m }}</option>
+                        @endforeach
                     </select>
                 </div>
 
@@ -142,7 +120,7 @@
             </div>
 
             @forelse($journal->volumes as $volume)
-                <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden" x-data="{ addIssueOpen: false }">
+                <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden" x-data="{ addIssueOpen: false, editVolumeOpen: false }">
                     <!-- Volume Header -->
                     <div class="p-5 bg-gradient-to-r from-slate-50 to-white dark:from-gray-700/50 dark:to-gray-800 border-b border-gray-100 dark:border-gray-700 flex flex-wrap items-center justify-between gap-3">
                         <div class="flex items-center gap-3">
@@ -166,7 +144,11 @@
                         </div>
 
                         <div class="flex items-center gap-2">
-                            <button type="button" @click="addIssueOpen = !addIssueOpen"
+                            <button type="button" @click="editVolumeOpen = !editVolumeOpen; addIssueOpen = false"
+                                class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg transition border border-slate-200">
+                                <span x-text="editVolumeOpen ? 'Close Edit' : 'Edit'"></span>
+                            </button>
+                            <button type="button" @click="addIssueOpen = !addIssueOpen; editVolumeOpen = false"
                                 class="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold rounded-lg transition border border-blue-200 flex items-center gap-1">
                                 <span x-text="addIssueOpen ? 'Close Form' : '+ Add Issue'"></span>
                             </button>
@@ -179,6 +161,43 @@
                                 </button>
                             </form>
                         </div>
+                    </div>
+
+                    <!-- Edit Volume Collapsible Form -->
+                    <div x-show="editVolumeOpen" x-transition class="p-5 bg-slate-50 border-b border-slate-200">
+                        <h4 class="text-xs font-bold uppercase tracking-wider text-slate-800 mb-3">Edit Volume {{ $volume->volume_number }} (Month &amp; Year)</h4>
+                        <form action="{{ route('admin.journals.volumes.update', [$journal, $volume]) }}" method="POST" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 items-end">
+                            @csrf
+                            @method('PUT')
+                            <div>
+                                <label class="block text-[11px] font-bold text-gray-600 mb-1">Volume Number <span class="text-red-500">*</span></label>
+                                <input type="text" name="volume_number" value="{{ $volume->volume_number }}" required
+                                    class="w-full px-3 py-2 rounded-lg bg-white border border-gray-200 text-xs font-semibold text-gray-800">
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-bold text-gray-600 mb-1">Month</label>
+                                <select name="month" class="w-full px-3 py-2 rounded-lg bg-white border border-gray-200 text-xs font-semibold text-gray-800">
+                                    <option value="">-- All Year / Annual --</option>
+                                    @foreach(['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'] as $m)
+                                        <option value="{{ $m }}" {{ $volume->month === $m ? 'selected' : '' }}>{{ $m }}</option>
+                                    @endforeach
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-bold text-gray-600 mb-1">Year <span class="text-red-500">*</span></label>
+                                <input type="number" name="year" value="{{ $volume->year }}" required min="1900" max="2100"
+                                    class="w-full px-3 py-2 rounded-lg bg-white border border-gray-200 text-xs font-semibold text-gray-800">
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <label class="flex items-center gap-1.5 cursor-pointer text-xs font-medium text-gray-700">
+                                    <input type="checkbox" name="is_published" value="1" {{ $volume->is_published ? 'checked' : '' }} class="w-3.5 h-3.5 text-blue-600 rounded border-gray-300">
+                                    <span>Publish</span>
+                                </label>
+                                <button type="submit" class="flex-1 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-lg text-xs transition">
+                                    Update
+                                </button>
+                            </div>
+                        </form>
                     </div>
 
                     <!-- Add Issue Collapsible Form -->

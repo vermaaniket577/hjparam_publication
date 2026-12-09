@@ -15,6 +15,8 @@ class VolumeController extends Controller
      */
     public function index(Journal $journal)
     {
+        self::normalizeBiMonths();
+
         $journal->load(['volumes' => function ($q) {
             $q->orderBy('year', 'desc')
               ->orderBy('volume_number', 'desc')
@@ -24,6 +26,41 @@ class VolumeController extends Controller
         }]);
 
         return view('admin.journals.volumes.index', compact('journal'));
+    }
+
+    /**
+     * Convert legacy bi-monthly/quarterly volume month labels to single month.
+     */
+    public static function normalizeBiMonths(): void
+    {
+        try {
+            $map = [
+                'Jan - Feb' => 'January',
+                'January - February' => 'January',
+                'Mar - Apr' => 'March',
+                'March - April' => 'March',
+                'May - Jun' => 'May',
+                'May - June' => 'May',
+                'Jul - Aug' => 'July',
+                'July - August' => 'July',
+                'Sep - Oct' => 'September',
+                'September - October' => 'September',
+                'Nov - Dec' => 'November',
+                'November - December' => 'November',
+                'Jan - Mar (Q1)' => 'January',
+                'Apr - Jun (Q2)' => 'April',
+                'Jul - Sep (Q3)' => 'July',
+                'Oct - Dec (Q4)' => 'October',
+                'Jan - Jun' => 'January',
+                'Jul - Dec' => 'July',
+            ];
+
+            foreach ($map as $old => $new) {
+                Volume::where('month', $old)->update(['month' => $new]);
+            }
+        } catch (\Throwable $e) {
+            // Silently continue
+        }
     }
 
     /**
@@ -44,6 +81,24 @@ class VolumeController extends Controller
 
         $monthYear = trim(($validated['month'] ?? '') . ' ' . $validated['year']);
         return back()->with('success', "Volume {$validated['volume_number']} ({$monthYear}) created successfully.");
+    }
+
+    /**
+     * Update an existing volume's number, month, year, or publish state.
+     */
+    public function update(Request $request, Journal $journal, Volume $volume)
+    {
+        $validated = $request->validate([
+            'volume_number' => 'required|string|max:50',
+            'month' => 'nullable|string|max:50',
+            'year' => 'required|integer|min:1900|max:2100',
+        ]);
+
+        $validated['is_published'] = $request->has('is_published');
+        $volume->update($validated);
+
+        $monthYear = trim(($validated['month'] ?? '') . ' ' . $validated['year']);
+        return back()->with('success', "Volume {$validated['volume_number']} ({$monthYear}) updated successfully.");
     }
 
     /**
