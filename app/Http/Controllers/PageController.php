@@ -136,6 +136,20 @@ class PageController extends Controller
         abort(404);
     }
 
+    public function editorialMember(\App\Models\EditorialBoard $member)
+    {
+        $member->loadMissing('journal');
+
+        $appointments = collect([$member]);
+        if (!empty($member->editor_uid)) {
+            $appointments = \App\Models\EditorialBoard::with('journal')
+                ->where('editor_uid', $member->editor_uid)
+                ->get();
+        }
+
+        return view('pages.about.editorial-member', compact('member', 'appointments'));
+    }
+
     public function submit()
     {
         return view('pages.author.submit');

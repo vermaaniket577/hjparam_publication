@@ -157,6 +157,7 @@ Route::get('/initiatives/join-us', [\App\Http\Controllers\PageController::class,
 Route::post('/initiatives/join-us', [\App\Http\Controllers\InitiativeController::class, 'storeJoinUs'])->name('initiatives.join-us.store');
 Route::get('/initiatives/{slug}', [\App\Http\Controllers\PageController::class, 'show'])->defaults('category', 'initiatives')->name('initiatives.show');
 Route::get('/about', [\App\Http\Controllers\PageController::class, 'show'])->defaults('category', 'about')->defaults('slug', 'about')->name('about');
+Route::get('/about/editorial-board/{member}', [\App\Http\Controllers\PageController::class, 'editorialMember'])->name('editorial-board.member');
 Route::get('/about/{slug}', [\App\Http\Controllers\PageController::class, 'show'])->defaults('category', 'about')->name('about.page');
 
 // Public Blog Routes
