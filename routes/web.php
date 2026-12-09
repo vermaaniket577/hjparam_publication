@@ -226,6 +226,7 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     Route::match(['get', 'post'], 'users/{user}/accept-reviewer', [\App\Http\Controllers\Admin\UserController::class, 'acceptReviewer'])->name('users.accept-reviewer');
     Route::match(['get', 'post'], 'users/{user}/reject-reviewer', [\App\Http\Controllers\Admin\UserController::class, 'rejectReviewer'])->name('users.reject-reviewer');
     Route::resource('users', \App\Http\Controllers\Admin\UserController::class);
+    Route::post('journals/{journal}/toggle-status', [\App\Http\Controllers\Admin\JournalController::class, 'toggleStatus'])->name('journals.toggle-status');
     Route::resource('journals', \App\Http\Controllers\Admin\JournalController::class);
     // Journal Volumes & Issues Management
     Route::get('journals/{journal}/volumes', [\App\Http\Controllers\Admin\VolumeController::class, 'index'])->name('journals.volumes.index');

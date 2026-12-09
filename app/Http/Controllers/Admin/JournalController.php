@@ -73,6 +73,15 @@ class JournalController extends Controller
         return redirect()->route('admin.journals.index')->with('success', 'Journal updated successfully.');
     }
 
+    public function toggleStatus(\App\Models\Journal $journal)
+    {
+        $journal->is_active = !$journal->is_active;
+        $journal->save();
+
+        $state = $journal->is_active ? 'Active' : 'Inactive';
+        return back()->with('success', "Journal '{$journal->title}' is now {$state}.");
+    }
+
     public function destroy(\App\Models\Journal $journal)
     {
         $journal->delete();

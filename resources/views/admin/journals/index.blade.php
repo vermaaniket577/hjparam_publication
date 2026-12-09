@@ -55,12 +55,19 @@
                                     class="text-blue-600 hover:text-blue-900 font-semibold mr-3">Volumes & Issues ({{ $journal->volumes()->count() }})</a>
                                 <a href="{{ route('admin.journals.edit', $journal) }}"
                                     class="text-indigo-600 hover:text-indigo-900 mr-3">Edit</a>
-                                <form action="{{ route('admin.journals.destroy', $journal) }}" method="POST"
-                                    class="inline-block"
-                                    onsubmit="return confirm('Are you sure you want to delete this journal? This might delete associated volumes and issues.');">
+                                <form action="{{ route('admin.journals.toggle-status', $journal) }}" method="POST"
+                                    class="inline-flex items-center align-middle">
                                     @csrf
-                                    @method('DELETE')
-                                    <button type="submit" class="text-red-600 hover:text-red-900">Delete</button>
+                                    <button type="submit"
+                                        title="{{ $journal->is_active ? 'Click to mark Inactive' : 'Click to mark Active' }}"
+                                        class="inline-flex items-center gap-2 focus:outline-none group">
+                                        <span class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out {{ $journal->is_active ? 'bg-green-500' : 'bg-gray-300' }}">
+                                            <span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out {{ $journal->is_active ? 'translate-x-4' : 'translate-x-0' }}"></span>
+                                        </span>
+                                        <span class="text-xs font-semibold {{ $journal->is_active ? 'text-green-700 group-hover:text-green-900' : 'text-gray-500 group-hover:text-gray-700' }}">
+                                            {{ $journal->is_active ? 'Active' : 'Inactive' }}
+                                        </span>
+                                    </button>
                                 </form>
                             </td>
                         </tr>
