@@ -44,6 +44,7 @@ function editorialBoardManager() {
             is_international: false,
             journal_id: '',
             email: '',
+            profile_url: '',
             role: '',
             bio: '',
             sort_order: 0,
@@ -106,6 +107,7 @@ function editorialBoardManager() {
                 is_international: Boolean(member.is_international),
                 journal_id: member.journal_id || '',
                 email: member.email || '',
+                profile_url: member.profile_url || '',
                 role: member.role || 'Editorial Board Member',
                 bio: member.bio || '',
                 sort_order: member.sort_order || 0,
@@ -1061,6 +1063,13 @@ function editorialBoardManager() {
                     </div>
 
                     <div>
+                        <label class="block text-xs font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">Institutional Profile Link (Optional)</label>
+                        <input type="url" name="profile_url" placeholder="https://university.edu/faculty/prof-name"
+                               class="w-full text-sm border-gray-300 dark:border-gray-700 dark:bg-gray-900 rounded-xl focus:ring-blue-500 focus:border-blue-500">
+                        <p class="text-[11px] text-gray-500 mt-1">Used for the &ldquo;View Profile&rdquo; button on public editorial board pages.</p>
+                    </div>
+
+                    <div>
                         <label class="block text-xs font-bold text-gray-700 uppercase mb-1">Bio / Research Domains (Optional)</label>
                         <textarea name="bio" rows="2" placeholder="e.g. Specializing in molecular dynamics and cellular automation. Research areas: Bioengineering, Molecular Biology."
                                   class="w-full text-sm border-gray-300 rounded-xl focus:ring-blue-500 focus:border-blue-500"></textarea>
@@ -1423,6 +1432,13 @@ function editorialBoardManager() {
                             <input type="number" name="sort_order" x-model="editMember.sort_order" min="0" 
                                    class="w-full text-sm border-gray-300 dark:border-gray-700 dark:bg-gray-900 rounded-xl focus:ring-blue-500 focus:border-blue-500">
                         </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-gray-700 dark:text-gray-300 uppercase mb-1">Institutional Profile Link (Optional)</label>
+                        <input type="url" name="profile_url" x-model="editMember.profile_url" placeholder="https://university.edu/faculty/prof-name"
+                               class="w-full text-sm border-gray-300 dark:border-gray-700 dark:bg-gray-900 rounded-xl focus:ring-blue-500 focus:border-blue-500">
+                        <p class="text-[11px] text-gray-500 mt-1">Used for the &ldquo;View Profile&rdquo; button on public editorial board pages.</p>
                     </div>
 
                     <div>

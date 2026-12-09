@@ -62,6 +62,7 @@ class EditorialBoardController extends Controller
             'is_international' => 'nullable|boolean',
             'role' => 'required|string|max:500',
             'email' => 'nullable|email|max:255',
+            'profile_url' => 'nullable|url|max:500',
             'bio' => 'nullable|string',
             'sort_order' => 'nullable|integer|min:0',
             'photo' => 'nullable|image|max:2048',
@@ -81,6 +82,9 @@ class EditorialBoardController extends Controller
 
         if (!\Illuminate\Support\Facades\Schema::hasColumn('editorial_boards', 'email')) {
             unset($validated['email']);
+        }
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('editorial_boards', 'profile_url')) {
+            unset($validated['profile_url']);
         }
 
         $createdMember = $journal->editorialBoard()->create($validated);
@@ -115,6 +119,7 @@ class EditorialBoardController extends Controller
             'is_international' => 'nullable|boolean',
             'role' => 'required|string|max:500',
             'email' => 'nullable|email|max:255',
+            'profile_url' => 'nullable|url|max:500',
             'bio' => 'nullable|string',
             'sort_order' => 'nullable|integer|min:0',
             'photo' => 'nullable|image|max:2048',
@@ -137,6 +142,9 @@ class EditorialBoardController extends Controller
 
         if (!\Illuminate\Support\Facades\Schema::hasColumn('editorial_boards', 'email')) {
             unset($validated['email']);
+        }
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('editorial_boards', 'profile_url')) {
+            unset($validated['profile_url']);
         }
 
         $member->update($validated);
@@ -321,6 +329,7 @@ class EditorialBoardController extends Controller
             'country' => 'nullable|string|max:100',
             'is_international' => 'nullable|boolean',
             'email' => 'nullable|email|max:255',
+            'profile_url' => 'nullable|url|max:500',
             'role' => 'required|string|max:500',
             'bio' => 'nullable|string',
             'photo' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
@@ -336,6 +345,7 @@ class EditorialBoardController extends Controller
 
         $sortOrder = $validated['sort_order'] ?? 0;
         $email = $validated['email'] ?? null;
+        $profileUrl = $validated['profile_url'] ?? null;
         $editorUid = 'ed_' . str_replace('-', '', (string) \Illuminate\Support\Str::uuid());
 
         foreach ($assignments as $jKey => $rolesList) {
@@ -353,6 +363,7 @@ class EditorialBoardController extends Controller
                 'country' => $validated['country'] ?? null,
                 'is_international' => $validated['is_international'] ?? false,
                 'email' => $email,
+                'profile_url' => $profileUrl,
                 'role' => $roleForJournal,
                 'bio' => $validated['bio'] ?? null,
                 'photo' => $photoPath,
@@ -391,6 +402,7 @@ class EditorialBoardController extends Controller
             'country' => 'nullable|string|max:100',
             'is_international' => 'nullable|boolean',
             'email' => 'nullable|email|max:255',
+            'profile_url' => 'nullable|url|max:500',
             'role' => 'required|string|max:500',
             'bio' => 'nullable|string',
             'photo' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
@@ -417,6 +429,7 @@ class EditorialBoardController extends Controller
 
         $sortOrder = $validated['sort_order'] ?? 0;
         $email = $validated['email'] ?? null;
+        $profileUrl = $validated['profile_url'] ?? null;
 
         // Find all existing records belonging to this editor
         $existingQuery = EditorialBoard::where('editor_uid', $editorUid);
@@ -447,6 +460,7 @@ class EditorialBoardController extends Controller
                 'country' => $validated['country'] ?? null,
                 'is_international' => $validated['is_international'] ?? false,
                 'email' => $email,
+                'profile_url' => $profileUrl,
                 'journal_id' => $journalId,
                 'role' => $roleForJournal,
                 'bio' => $validated['bio'] ?? null,
@@ -559,6 +573,11 @@ class EditorialBoardController extends Controller
             if (!\Illuminate\Support\Facades\Schema::hasColumn('editorial_boards', 'email')) {
                 \Illuminate\Support\Facades\Schema::table('editorial_boards', function ($table) {
                     $table->string('email')->nullable()->after('affiliation');
+                });
+            }
+            if (!\Illuminate\Support\Facades\Schema::hasColumn('editorial_boards', 'profile_url')) {
+                \Illuminate\Support\Facades\Schema::table('editorial_boards', function ($table) {
+                    $table->string('profile_url', 500)->nullable()->after('email');
                 });
             }
             if (!\Illuminate\Support\Facades\Schema::hasColumn('editorial_boards', 'editor_uid')) {

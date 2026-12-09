@@ -20,6 +20,7 @@ class EditorialBoard extends Model
         'country',
         'is_international',
         'email',
+        'profile_url',
         'role',
         'bio',
         'photo',

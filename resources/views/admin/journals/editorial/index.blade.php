@@ -17,7 +17,7 @@
     editRoleDropdownOpen: false,
     editRoleSearch: '',
     editCustomRoleInput: '',
-    editMember: { id: null, name: '', role: '', affiliation: '', email: '', bio: '', sort_order: 0, photo_url: '' },
+    editMember: { id: null, name: '', role: '', affiliation: '', email: '', profile_url: '', bio: '', sort_order: 0, photo_url: '' },
     openEditModal(m, photoUrl) {
         this.editMember = {
             id: m.id,
@@ -25,6 +25,7 @@
             role: m.role || 'Editorial Board Member',
             affiliation: m.affiliation || '',
             email: m.email || '',
+            profile_url: m.profile_url || '',
             bio: m.bio || '',
             sort_order: m.sort_order || 0,
             photo_url: photoUrl || ''
@@ -454,6 +455,11 @@
                 </div>
 
                 <div>
+                    <label class="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Institutional Profile Link (Optional)</label>
+                    <input type="url" name="profile_url" class="w-full text-sm border-gray-300 rounded-xl focus:ring-blue-500 focus:border-blue-500" placeholder="https://university.edu/faculty/prof-name">
+                </div>
+
+                <div>
                     <label class="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Bio / Research Interests</label>
                     <textarea name="bio" rows="2" class="w-full text-sm border-gray-300 rounded-xl focus:ring-blue-500 focus:border-blue-500" placeholder="Brief academic profile or areas of expertise..."></textarea>
                 </div>
@@ -609,6 +615,11 @@
                 <div>
                     <label class="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Email</label>
                     <input type="email" name="email" x-model="editMember.email" class="w-full text-sm border-gray-300 rounded-xl focus:ring-blue-500 focus:border-blue-500">
+                </div>
+
+                <div>
+                    <label class="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Institutional Profile Link (Optional)</label>
+                    <input type="url" name="profile_url" x-model="editMember.profile_url" class="w-full text-sm border-gray-300 rounded-xl focus:ring-blue-500 focus:border-blue-500" placeholder="https://university.edu/faculty/prof-name">
                 </div>
 
                 <div>

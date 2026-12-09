@@ -137,6 +137,12 @@
                                         Contact Editor
                                     </a>
                                 @endif
+                                @if(!empty($chief->profile_url))
+                                    <a href="{{ $chief->profile_url }}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold rounded-lg hover:bg-emerald-100 transition">
+                                        View Profile
+                                        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>
+                                    </a>
+                                @endif
                             </div>
                         </div>
                     </div>
@@ -195,12 +201,22 @@
                                 </p>
                             @endif
 
-                            @if($editor->email)
-                                <div class="mt-3 pt-3 border-t border-slate-100 text-right">
-                                    <a href="mailto:{{ $editor->email }}" class="text-xs text-blue-600 hover:underline inline-flex items-center gap-1 font-medium">
-                                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>
-                                        {{ $editor->email }}
-                                    </a>
+                            @if($editor->email || !empty($editor->profile_url))
+                                <div class="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
+                                    <div>
+                                        @if($editor->email)
+                                            <a href="mailto:{{ $editor->email }}" class="text-xs text-blue-600 hover:underline inline-flex items-center gap-1 font-medium">
+                                                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>
+                                                {{ $editor->email }}
+                                            </a>
+                                        @endif
+                                    </div>
+                                    @if(!empty($editor->profile_url))
+                                        <a href="{{ $editor->profile_url }}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold rounded-lg hover:bg-emerald-100 transition">
+                                            View Profile
+                                            <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>
+                                        </a>
+                                    @endif
                                 </div>
                             @endif
                         </div>
@@ -252,6 +268,15 @@
                                 <p class="text-xs text-slate-500 mt-2 line-clamp-2">
                                     {{ $member->bio }}
                                 </p>
+                            @endif
+
+                            @if(!empty($member->profile_url))
+                                <div class="mt-3 pt-3 border-t border-slate-100">
+                                    <a href="{{ $member->profile_url }}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold rounded-lg hover:bg-emerald-100 transition">
+                                        View Profile
+                                        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>
+                                    </a>
+                                </div>
                             @endif
                         </div>
                     @endforeach
