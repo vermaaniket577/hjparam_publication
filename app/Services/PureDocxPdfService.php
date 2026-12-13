@@ -24,7 +24,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PureDocxPdfService
 {
-    protected const RENDERER_VERSION = 'pure_v5';
+    protected const RENDERER_VERSION = 'pure_v6';
 
     protected const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     protected const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -315,12 +315,8 @@ class PureDocxPdfService
             $this->drawWatermark();
         }
 
-        // Draw running header (either DOCX header or auto-generated Image 1 journal header)
-        if ($this->headerData !== null) {
-            $this->drawRunningHeader();
-        } else {
-            $this->drawDefaultImage1Header();
-        }
+        // Always render the standardized Image 1 journal header (never legacy DOCX running headers)
+        $this->drawDefaultImage1Header();
     }
 
     /**

@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v3';
+    protected const STAMPER_VERSION = 'stamp_v4';
 
     protected string $pdf = '';
     protected array $xref = [];
@@ -239,10 +239,10 @@ class PdfHeaderFooterService
         $xLeft = $x0 + $marginL;
         $xRight = $x1 - $marginR;
 
-        // 1. White-out header band so old "HJPARAM Publication" or placeholders are cleanly covered
+        // 1. White-out full-width header band so old running headers / "HJPARAM Publication" / stray lines are cleanly covered
         $maskTop = $y1;
         $maskBottom = $y1 - 69.5;
-        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 10.0, $maskBottom, $pageW - 20.0, $maskTop - $maskBottom);
+        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0, $maskBottom, $pageW, $maskTop - $maskBottom);
 
         $topY = $y1 - 19.0;
         $textLeftX = $xLeft;
@@ -330,9 +330,9 @@ class PdfHeaderFooterService
         // Clean blue divider rule (Image 1)
         $out .= sprintf("1.50 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $ruleY, $xRight, $ruleY);
 
-        // 2. White-out full footer band (covers legacy Word/LibreOffice teal line + "HJPARAM Publication" text)
+        // 2. White-out full-width footer band (covers legacy Word/LibreOffice teal line + "HJPARAM Publication" text)
         $fMaskTop = $y0 + 46.0;
-        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 10.0, $y0, $pageW - 20.0, $fMaskTop - $y0);
+        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0, $y0, $pageW, $fMaskTop - $y0);
 
         $fy = $y0 + 22.0;
         $fSize = 7.2;

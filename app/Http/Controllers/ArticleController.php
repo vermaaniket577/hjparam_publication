@@ -145,7 +145,9 @@ class ArticleController extends Controller
             try {
                 $loPdf = DocxConverterService::convert($wordPath, $articleMeta);
                 if ($loPdf && file_exists($loPdf)) {
-                    return response()->file($loPdf, array_merge($noCacheHeaders, [
+                    $stampedPdf = PdfHeaderFooterService::stampFile($loPdf, $articleMeta);
+                    $servePath = ($stampedPdf && file_exists($stampedPdf)) ? $stampedPdf : $loPdf;
+                    return response()->file($servePath, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
                         'Content-Disposition' => 'inline; filename="' . $filename . '"',
                     ]));
@@ -158,7 +160,9 @@ class ArticleController extends Controller
             try {
                 $purePdfPath = PureDocxPdfService::convert($wordPath, false, $articleMeta);
                 if ($purePdfPath && file_exists($purePdfPath)) {
-                    return response()->file($purePdfPath, array_merge($noCacheHeaders, [
+                    $stampedPdf = PdfHeaderFooterService::stampFile($purePdfPath, $articleMeta);
+                    $servePath = ($stampedPdf && file_exists($stampedPdf)) ? $stampedPdf : $purePdfPath;
+                    return response()->file($servePath, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
                         'Content-Disposition' => 'inline; filename="' . $filename . '"',
                     ]));
@@ -171,7 +175,9 @@ class ArticleController extends Controller
             try {
                 $domPdfPath = DocxToPdfService::convert($wordPath, false, $articleMeta);
                 if ($domPdfPath && file_exists($domPdfPath)) {
-                    return response()->file($domPdfPath, array_merge($noCacheHeaders, [
+                    $stampedPdf = PdfHeaderFooterService::stampFile($domPdfPath, $articleMeta);
+                    $servePath = ($stampedPdf && file_exists($stampedPdf)) ? $stampedPdf : $domPdfPath;
+                    return response()->file($servePath, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
                         'Content-Disposition' => 'inline; filename="' . $filename . '"',
                     ]));
@@ -187,7 +193,9 @@ class ArticleController extends Controller
             try {
                 $purePdfPath = PureDocxPdfService::convert($binStr, true, $articleMeta);
                 if ($purePdfPath && file_exists($purePdfPath)) {
-                    return response()->file($purePdfPath, array_merge($noCacheHeaders, [
+                    $stampedPdf = PdfHeaderFooterService::stampFile($purePdfPath, $articleMeta);
+                    $servePath = ($stampedPdf && file_exists($stampedPdf)) ? $stampedPdf : $purePdfPath;
+                    return response()->file($servePath, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
                         'Content-Disposition' => 'inline; filename="' . $filename . '"',
                     ]));
@@ -199,7 +207,9 @@ class ArticleController extends Controller
             try {
                 $domPdfPath = DocxToPdfService::convert($binStr, true, $articleMeta);
                 if ($domPdfPath && file_exists($domPdfPath)) {
-                    return response()->file($domPdfPath, array_merge($noCacheHeaders, [
+                    $stampedPdf = PdfHeaderFooterService::stampFile($domPdfPath, $articleMeta);
+                    $servePath = ($stampedPdf && file_exists($stampedPdf)) ? $stampedPdf : $domPdfPath;
+                    return response()->file($servePath, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
                         'Content-Disposition' => 'inline; filename="' . $filename . '"',
                     ]));
