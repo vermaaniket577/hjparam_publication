@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v8';
+    protected const STAMPER_VERSION = 'stamp_v9';
 
     /**
      * Normalize any bi-monthly, quarterly, or abbreviated month string
@@ -240,9 +240,9 @@ class PdfHeaderFooterService
 
             $shiftY = 0.0;
             $bodyTopY = $analysis['bodyTopY'] ?? null;
-            if ($bodyTopY !== null && $bodyTopY < ($y1 - 98.0)) {
-                $shiftY = min(75.0, ($y1 - 82.0) - $bodyTopY);
-                if ($shiftY < 6.0) {
+            if ($bodyTopY !== null && $bodyTopY < ($y1 - 76.0)) {
+                $shiftY = min(80.0, ($y1 - 69.5) - $bodyTopY);
+                if ($shiftY < 5.0) {
                     $shiftY = 0.0;
                 }
             }
@@ -262,8 +262,15 @@ class PdfHeaderFooterService
             }
 
             $effHeaderMaskBot = $analysis['headerMaskBottom'];
-            if ($shiftY > 0.0 && $effHeaderMaskBot !== null) {
-                $effHeaderMaskBot = min($y1 - 69.5, $effHeaderMaskBot + $shiftY);
+            if ($shiftY > 0.0) {
+                if ($effHeaderMaskBot !== null) {
+                    $effHeaderMaskBot = min($y1 - 65.0, $effHeaderMaskBot + $shiftY);
+                    // Guarantee white-out mask stays strictly above shifted body content top
+                    if ($bodyTopY !== null) {
+                        $shiftedBodyTop = $bodyTopY + $shiftY;
+                        $effHeaderMaskBot = max($effHeaderMaskBot, $shiftedBodyTop + 1.5);
+                    }
+                }
             }
             $effFooterMaskTop = $analysis['footerMaskTop'];
             if ($shiftY > 0.0) {
@@ -335,9 +342,9 @@ class PdfHeaderFooterService
         $xRight = $x1 - $marginR;
 
         // 1. White-out full-width header band so old running headers / "HJPARAM Publication" / stray lines are cleanly covered.
-        //    If a deeper legacy header (e.g. from Word/LibreOffice with larger top margin) was detected, extend cleanly below it.
+        //    Keep default bottom edge tight at y1 - 65.0 (~8.25pt below blue divider rule) so body never gets clipped.
         $maskTop = $y1;
-        $maskBottom = $y1 - 69.5;
+        $maskBottom = $y1 - 65.0;
         if ($dynamicMaskBottom !== null && $dynamicMaskBottom < $maskBottom && $dynamicMaskBottom >= ($y1 - 140.0)) {
             $maskBottom = $dynamicMaskBottom;
         }
@@ -530,7 +537,7 @@ class PdfHeaderFooterService
     protected function analyzePageStreams(array $contentRefs, float $x0, float $y0, float $x1, float $y1): array
     {
         $pageW = $x1 - $x0;
-        $hZoneTop = $y1 - 62.0;
+        $hZoneTop = $y1 - 58.0;
         $hZoneBot = $y1 - 138.0;
         $fZoneTop = $y0 + 70.0;
         $fZoneBot = $y0 + 30.0;
@@ -538,8 +545,11 @@ class PdfHeaderFooterService
         $lowestLegacyRuleY = null;
         $lowestLegacyTextY = null;
         $safetyTopY = null;
+        $highestBadgeTop = null;
         $highestFooterY = null;
+        $candidateHeaderRules = [];
         $visualBodyEvents = [];
+        $nonLegacyTextBaselines = [];
 
         $qDepth = 0;
         $minQDepth = 0;
@@ -590,13 +600,14 @@ class PdfHeaderFooterService
                 continue;
             }
 
-            // Track vertical affine CTM (sy, ty) and stroke/fill blue/teal colors
+            // Track vertical affine CTM (sy, ty) and stroke/fill colors (supporting RG/rg, G/g, SCN/scn)
             $stack = [];
             $sy = 1.0;
             $ty = 0.0;
             $sx = 1.0;
             $isAccentStroke = false;
             $isAccentFill = false;
+            $isWhiteStroke = false;
             $isWhiteFill = false;
             $tmY = 0.0;
             $lastMoveX = null;
@@ -614,19 +625,19 @@ class PdfHeaderFooterService
                 if (preg_match('/^(?:q\s*)+$/', $line)) {
                     $countQ = substr_count($line, 'q');
                     for ($qi = 0; $qi < $countQ; $qi++) {
-                        $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill];
+                        $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteStroke, $isWhiteFill];
                     }
                     continue;
                 }
                 if (preg_match('/^(?:Q\s*)+$/', $line)) {
                     $countQ = substr_count($line, 'Q');
                     for ($qi = 0; $qi < $countQ && !empty($stack); $qi++) {
-                        [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill] = array_pop($stack);
+                        [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteStroke, $isWhiteFill] = array_pop($stack);
                     }
                     continue;
                 }
                 if (preg_match('/^q\b/', (string) $trimmedNoStr)) {
-                    $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill];
+                    $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteStroke, $isWhiteFill];
                 }
 
                 // CTM transform (a b c d e f cm)
@@ -641,23 +652,30 @@ class PdfHeaderFooterService
                     }
                 }
 
-                // Accent blue/teal stroke / fill color
-                if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+RG\b/', $line, $rgm)) {
+                // Stroke / fill color (RGB RG/rg, Gray G/g, ICC SCN/scn/SC/sc)
+                if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+(?:RG|SCN|SC)\b/', $line, $rgm)) {
                     $r = (float) $rgm[1];
                     $g = (float) $rgm[2];
                     $b = (float) $rgm[3];
-                    $isAccentStroke = ($b >= 0.35 && ($b > ($r + 0.15) || $g >= 0.45));
+                    $isWhiteStroke = ($r >= 0.98 && $g >= 0.98 && $b >= 0.98);
+                    $isAccentStroke = (!$isWhiteStroke && (($b >= 0.35 && ($b > ($r + 0.15) || $g >= 0.45)) || ($g >= 0.40 && $g > ($r + 0.12))));
+                } elseif (preg_match('/(\d*\.?\d+)\s+G\b/', $line, $gm)) {
+                    $isWhiteStroke = ((float) $gm[1] >= 0.98);
+                    $isAccentStroke = false;
                 }
-                if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+rg\b/', $line, $rgm)) {
+                if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+(?:rg|scn|sc)\b/', $line, $rgm)) {
                     $r = (float) $rgm[1];
                     $g = (float) $rgm[2];
                     $b = (float) $rgm[3];
                     $isWhiteFill = ($r >= 0.98 && $g >= 0.98 && $b >= 0.98);
-                    $isAccentFill = ($b >= 0.35 && ($b > ($r + 0.15) || $g >= 0.45));
+                    $isAccentFill = (!$isWhiteFill && (($b >= 0.35 && ($b > ($r + 0.15) || $g >= 0.45)) || ($g >= 0.40 && $g > ($r + 0.12))));
+                } elseif (preg_match('/(\d*\.?\d+)\s+g\b/', $line, $gm)) {
+                    $isWhiteFill = ((float) $gm[1] >= 0.98);
+                    $isAccentFill = false;
                 }
 
-                // Wide horizontal accent rule: x1 y1 m x2 y2 l S
-                if ($isAccentStroke && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm)) {
+                // Wide horizontal divider rule: x1 y1 m x2 y2 l (any visible non-white color)
+                if (!$isWhiteStroke && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm)) {
                     $lx1 = (float) $lm[1];
                     $ly1 = (float) $lm[2];
                     $lx2 = (float) $lm[3];
@@ -665,87 +683,100 @@ class PdfHeaderFooterService
                     $py1 = $sy * $ly1 + $ty;
                     $py2 = $sy * $ly2 + $ty;
                     $w = abs($sx * ($lx2 - $lx1));
-                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50)) {
+                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.45)) {
                         if ($py1 <= $hZoneTop && $py1 >= $hZoneBot) {
-                            $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
-                        } elseif ($py1 >= $fZoneBot && $py1 <= $fZoneTop) {
+                            $candidateHeaderRules[] = $py1;
+                            if ($isAccentStroke) {
+                                $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                            }
+                        } elseif ($py1 >= $fZoneBot && $py1 <= $fZoneTop && $isAccentStroke) {
                             $highestFooterY = ($highestFooterY === null) ? ($py1 + 2.0) : max($highestFooterY, $py1 + 2.0);
                         }
                     }
                 } elseif (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s*$/', $line, $mm)) {
                     $lastMoveX = (float) $mm[1];
                     $lastMoveY = (float) $mm[2];
-                } elseif ($isAccentStroke && $lastMoveY !== null && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm2)) {
+                } elseif (!$isWhiteStroke && $lastMoveY !== null && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm2)) {
                     $lx2 = (float) $lm2[1];
                     $ly2 = (float) $lm2[2];
                     $py1 = $sy * $lastMoveY + $ty;
                     $py2 = $sy * $ly2 + $ty;
                     $w = abs($sx * ($lx2 - $lastMoveX));
-                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50)) {
+                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.45)) {
                         if ($py1 <= $hZoneTop && $py1 >= $hZoneBot) {
-                            $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
-                        } elseif ($py1 >= $fZoneBot && $py1 <= $fZoneTop) {
+                            $candidateHeaderRules[] = $py1;
+                            if ($isAccentStroke) {
+                                $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                            }
+                        } elseif ($py1 >= $fZoneBot && $py1 <= $fZoneTop && $isAccentStroke) {
                             $highestFooterY = ($highestFooterY === null) ? ($py1 + 2.0) : max($highestFooterY, $py1 + 2.0);
                         }
                     }
                     $lastMoveY = null;
                 }
 
-                // Wide thin accent rectangle rule: x y w h re f
-                if ($isAccentFill && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+re\b/', $line, $rem)) {
+                // Wide thin rectangle divider rule OR RESEARCH ARTICLE colored badge (handles re + f on same or next line)
+                if (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+re\b/', $line, $rem)) {
                     $ry = (float) $rem[2];
                     $rw = abs($sx * (float) $rem[3]);
                     $rh = abs($sy * (float) $rem[4]);
-                    $py = $sy * $ry + $ty;
-                    if ($rw >= ($pageW * 0.50) && $rh <= 5.0) {
-                        if ($py <= $hZoneTop && $py >= $hZoneBot) {
-                            $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py : min($lowestLegacyRuleY, $py);
-                        } elseif ($py >= $fZoneBot && $py <= $fZoneTop) {
-                            $highestFooterY = ($highestFooterY === null) ? ($py + $rh + 2.0) : max($highestFooterY, $py + $rh + 2.0);
+                    $pyBot = ($sy >= 0) ? ($sy * $ry + $ty) : ($sy * ($ry + (float) $rem[4]) + $ty);
+                    $pyTop = $pyBot + $rh;
+                    if (!$isWhiteFill && $rw >= ($pageW * 0.45) && $rh <= 4.5) {
+                        if ($pyBot <= $hZoneTop && $pyBot >= $hZoneBot) {
+                            $candidateHeaderRules[] = $pyBot;
+                            if ($isAccentFill) {
+                                $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $pyBot : min($lowestLegacyRuleY, $pyBot);
+                            }
+                        } elseif ($pyBot >= $fZoneBot && $pyBot <= $fZoneTop && $isAccentFill) {
+                            $highestFooterY = ($highestFooterY === null) ? ($pyTop + 2.0) : max($highestFooterY, $pyTop + 2.0);
                         }
+                    } elseif (!$isWhiteFill && $rw >= 20.0 && $rh >= 6.0 && $rh <= 26.0 && $pyTop <= ($y1 - 60.0) && $pyTop >= ($y1 - 210.0)) {
+                        $highestBadgeTop = ($highestBadgeTop === null) ? $pyTop : max($highestBadgeTop, $pyTop);
+                        $visualBodyEvents[] = ['y' => $pyTop, 'baseY' => $pyBot + 2.0, 'isBadge' => true];
                     }
                 }
 
                 // Text matrix / positioning
                 if (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+Tm\b/', $line, $tmm)) {
                     $tmY = (float) $tmm[6];
-                } elseif (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+Td\b/', $line, $tdm)) {
+                } elseif (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(?:Td|TD)\b/', $line, $tdm)) {
                     $tmY += (float) $tdm[2];
                 }
 
-                // Track non-white filled shapes (like RESEARCH ARTICLE green badge) for excess top-gap detection
-                if (!$isWhiteFill && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+re\s+f\b/', $line, $rfm)) {
-                    $rfTop = ($sy * ((float) $rfm[2] + (float) $rfm[4])) + $ty;
-                    $rfW = abs($sx * (float) $rfm[3]);
-                    $rfH = abs($sy * (float) $rfm[4]);
-                    if ($rfW >= 20.0 && $rfH >= 6.0 && $rfTop <= ($y1 - 62.0) && $rfTop >= ($y1 - 210.0)) {
-                        $visualBodyEvents[] = ['y' => $rfTop, 'isRule' => false];
-                    }
-                }
-
-                // Check literal text strings inside header / footer / top body zones
-                if (strpos($line, '(') !== false && (strpos($line, 'Tj') !== false || strpos($line, 'TJ') !== false)) {
+                // Check literal (...) or CID hex <...> text strings inside header / footer / top body zones
+                $hasTextOp = (strpos($line, 'Tj') !== false || strpos($line, 'TJ') !== false);
+                if ($hasTextOp && strpos($line, '(') !== false) {
                     $pageY = $sy * $tmY + $ty;
                     if (preg_match_all('/\(([^()]*)\)/', $line, $sm)) {
                         $txt = strtolower(implode('', $sm[1]));
-                        if ($pageY <= ($y1 - 62.0) && $pageY >= ($y1 - 210.0) && trim($txt) !== '') {
-                            $visualBodyEvents[] = ['y' => $pageY, 'isRule' => false];
-                        }
+                        $isLegacyTxt = (
+                            strpos($txt, 'hjparam publication') !== false ||
+                            strpos($txt, 'open access') !== false ||
+                            strpos($txt, 'peer reviewed') !== false ||
+                            strpos($txt, 'doi:') !== false ||
+                            strpos($txt, '10.xxxxx') !== false ||
+                            strpos($txt, 'issn:') !== false ||
+                            strpos($txt, 'pp. xx') !== false ||
+                            preg_match('/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s*[-–—]\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/iu', $txt)
+                        );
                         if ($pageY <= $hZoneTop && $pageY >= $hZoneBot) {
                             if (strpos($txt, 'research article') !== false || strpos($txt, 'received:') !== false) {
-                                $safetyTopY = ($safetyTopY === null) ? $pageY : max($safetyTopY, $pageY);
-                            } elseif (
-                                strpos($txt, 'hjparam publication') !== false ||
-                                strpos($txt, 'open access') !== false ||
-                                strpos($txt, 'peer reviewed') !== false ||
-                                strpos($txt, 'doi:') !== false ||
-                                strpos($txt, '10.xxxxx') !== false ||
-                                strpos($txt, 'issn:') !== false ||
-                                strpos($txt, 'pp. xx') !== false ||
-                                preg_match('/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s*[-–—]\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/iu', $txt)
-                            ) {
+                                $safetyTopY = ($safetyTopY === null) ? ($pageY + 9.5) : max($safetyTopY, $pageY + 9.5);
+                                $visualBodyEvents[] = ['y' => $pageY + 9.5, 'baseY' => $pageY, 'isBadge' => false];
+                                $nonLegacyTextBaselines[] = $pageY;
+                            } elseif ($isLegacyTxt) {
                                 $lowestLegacyTextY = ($lowestLegacyTextY === null) ? $pageY : min($lowestLegacyTextY, $pageY);
+                            } elseif (trim($txt) !== '') {
+                                $visualBodyEvents[] = ['y' => $pageY + 8.5, 'baseY' => $pageY, 'isBadge' => false];
+                                $nonLegacyTextBaselines[] = $pageY;
                             }
+                        } elseif ($pageY < $hZoneBot && $pageY >= ($y1 - 210.0) && trim($txt) !== '') {
+                            if (strpos($txt, 'research article') !== false || strpos($txt, 'received:') !== false) {
+                                $safetyTopY = ($safetyTopY === null) ? ($pageY + 9.5) : max($safetyTopY, $pageY + 9.5);
+                            }
+                            $visualBodyEvents[] = ['y' => $pageY + 8.5, 'baseY' => $pageY, 'isBadge' => false];
+                            $nonLegacyTextBaselines[] = $pageY;
                         } elseif ($pageY >= $fZoneBot && $pageY <= $fZoneTop) {
                             if (
                                 strpos($txt, 'hjparam') !== false ||
@@ -758,30 +789,58 @@ class PdfHeaderFooterService
                             }
                         }
                     }
+                } elseif ($hasTextOp && strpos($line, '<') !== false) {
+                    // CID / Identity-H hex-encoded text string (e.g. Microsoft Word TrueType subset PDF)
+                    $pageY = $sy * $tmY + $ty;
+                    if ($pageY <= $hZoneTop && $pageY >= ($y1 - 210.0)) {
+                        $visualBodyEvents[] = ['y' => $pageY + 8.5, 'baseY' => $pageY, 'isBadge' => false];
+                        $nonLegacyTextBaselines[] = $pageY;
+                    }
                 }
 
                 if (preg_match('/\bQ$/', (string) $trimmedNoStr) && !empty($stack)) {
-                    [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill] = array_pop($stack);
+                    [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteStroke, $isWhiteFill] = array_pop($stack);
                 }
             }
+        }
+
+        if ($safetyTopY === null && $highestBadgeTop !== null) {
+            $safetyTopY = $highestBadgeTop;
+        }
+
+        // Any wide thin horizontal rule sitting ABOVE RESEARCH ARTICLE (or above the top body line) is a stray old header rule
+        $bodyBaselineCeiling = !empty($nonLegacyTextBaselines) ? max($nonLegacyTextBaselines) : null;
+        $strayRuleAboveBody = null;
+        foreach ($candidateHeaderRules as $ry) {
+            if ($safetyTopY !== null && $ry > ($safetyTopY - 1.0)) {
+                $strayRuleAboveBody = ($strayRuleAboveBody === null) ? $ry : min($strayRuleAboveBody, $ry);
+            } elseif ($safetyTopY === null && $bodyBaselineCeiling !== null && $ry >= ($bodyBaselineCeiling + 1.0)) {
+                $strayRuleAboveBody = ($strayRuleAboveBody === null) ? $ry : min($strayRuleAboveBody, $ry);
+            }
+        }
+        if ($strayRuleAboveBody !== null) {
+            $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $strayRuleAboveBody : min($lowestLegacyRuleY, $strayRuleAboveBody);
         }
 
         $headerBottom = null;
         if ($lowestLegacyRuleY !== null) {
-            $headerBottom = $lowestLegacyRuleY - 4.0;
+            $headerBottom = $lowestLegacyRuleY - 2.5;
         } elseif ($lowestLegacyTextY !== null) {
             $headerBottom = $lowestLegacyTextY - 12.0;
         }
         if ($headerBottom !== null && $safetyTopY !== null) {
-            $headerBottom = max($headerBottom, $safetyTopY + 8.0);
+            $headerBottom = max($headerBottom, $safetyTopY + 1.5);
         }
 
-        $maskBound = $headerBottom !== null ? min($y1 - 69.5, $headerBottom) : ($y1 - 69.5);
+        $maskBound = $headerBottom !== null ? min($y1 - 65.0, $headerBottom) : ($y1 - 65.0);
         $bodyTopY = null;
         foreach ($visualBodyEvents as $ev) {
-            if ($ev['y'] < ($maskBound - 1.0) && $ev['y'] >= ($y1 - 210.0)) {
+            if ($ev['y'] <= ($maskBound + 1.0) && $ev['y'] >= ($y1 - 210.0)) {
                 $bodyTopY = ($bodyTopY === null) ? $ev['y'] : max($bodyTopY, $ev['y']);
             }
+        }
+        if ($safetyTopY !== null) {
+            $bodyTopY = ($bodyTopY === null) ? $safetyTopY : max($bodyTopY, $safetyTopY);
         }
 
         return [
