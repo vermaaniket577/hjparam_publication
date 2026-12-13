@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v5';
+    protected const STAMPER_VERSION = 'stamp_v6';
 
     /**
      * Normalize any bi-monthly, quarterly, or abbreviated month string
@@ -221,16 +221,7 @@ class PdfHeaderFooterService
                 continue;
             }
 
-            $overlayStream = "\nQ\nq\n" . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoInfo) . "\nQ\n";
-            $overlayId = $nextId++;
-            $compressed = function_exists('gzcompress') ? @gzcompress($overlayStream, 9) : false;
-            if ($compressed !== false && strlen($compressed) < strlen($overlayStream)) {
-                $newObjects[$overlayId] = sprintf("<< /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream", strlen($compressed), $compressed);
-            } else {
-                $newObjects[$overlayId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($overlayStream), $overlayStream);
-            }
-
-            // Build updated /Contents array
+            // Build updated /Contents references FIRST so we can detect any deeper legacy header
             $origContents = $page['ContentsRaw'] ?? '';
             $contentRefs = [];
             if (preg_match_all('/(\d+\s+\d+\s+R)/', $origContents, $cm)) {
@@ -238,6 +229,16 @@ class PdfHeaderFooterService
             }
             if (empty($contentRefs)) {
                 continue;
+            }
+
+            $dynamicMaskBottom = $this->detectLegacyHeaderMaskBottom($contentRefs, $x0, $y0, $x1, $y1);
+            $overlayStream = "\nQ\nq\n" . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoInfo, $dynamicMaskBottom) . "\nQ\n";
+            $overlayId = $nextId++;
+            $compressed = function_exists('gzcompress') ? @gzcompress($overlayStream, 9) : false;
+            if ($compressed !== false && strlen($compressed) < strlen($overlayStream)) {
+                $newObjects[$overlayId] = sprintf("<< /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream", strlen($compressed), $compressed);
+            } else {
+                $newObjects[$overlayId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($overlayStream), $overlayStream);
             }
             $newContentsVal = '[' . "{$qId} 0 R " . implode(' ', $contentRefs) . " {$overlayId} 0 R" . ']';
 
@@ -278,7 +279,7 @@ class PdfHeaderFooterService
     // OVERLAY DRAWING (IMAGE 1 HEADER & IMAGE 2 FOOTER)
     // =========================================================================
 
-    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, ?array $logoInfo): string
+    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, ?array $logoInfo, ?float $dynamicMaskBottom = null): string
     {
         $out = '';
         $pageW = $x1 - $x0;
@@ -287,9 +288,13 @@ class PdfHeaderFooterService
         $xLeft = $x0 + $marginL;
         $xRight = $x1 - $marginR;
 
-        // 1. White-out full-width header band so old running headers / "HJPARAM Publication" / stray lines are cleanly covered
+        // 1. White-out full-width header band so old running headers / "HJPARAM Publication" / stray lines are cleanly covered.
+        //    If a deeper legacy header (e.g. from Word/LibreOffice with larger top margin) was detected, extend cleanly below it.
         $maskTop = $y1;
         $maskBottom = $y1 - 69.5;
+        if ($dynamicMaskBottom !== null && $dynamicMaskBottom < $maskBottom && $dynamicMaskBottom >= ($y1 - 140.0)) {
+            $maskBottom = $dynamicMaskBottom;
+        }
         $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0, $maskBottom, $pageW, $maskTop - $maskBottom);
 
         $topY = $y1 - 19.0;
@@ -410,6 +415,197 @@ class PdfHeaderFooterService
         $out .= $this->pdfText($sx + $pw1 + $pw2, $fy, $p3, false, $fSize, 0.333, 0.333, 0.333);
 
         return $out;
+    }
+
+    /**
+     * Scan a page's existing content streams to detect whether a legacy header
+     * (e.g. "HJPARAM Publication", old DOI/Vol line, or blue divider rule from a
+     * Word/LibreOffice PDF with a larger top margin) extends below y1 - 69.5.
+     * Never erases the "RESEARCH ARTICLE" badge / dates bar.
+     */
+    protected function detectLegacyHeaderMaskBottom(array $contentRefs, float $x0, float $y0, float $x1, float $y1): ?float
+    {
+        $pageW = $x1 - $x0;
+        $zoneTop = $y1 - 62.0;
+        $zoneBot = $y1 - 138.0;
+
+        $lowestLegacyRuleY = null;
+        $lowestLegacyTextY = null;
+        $safetyTopY = null;
+
+        foreach ($contentRefs as $ref) {
+            if (!preg_match('/^(\d+)\s+/', trim($ref), $rm)) {
+                continue;
+            }
+            $objId = (int) $rm[1];
+            $body = $this->readRawObjectBody($objId);
+            if (!$body) {
+                continue;
+            }
+            $parsed = $this->extractDictAndStream($body);
+            if (!$parsed) {
+                continue;
+            }
+            $raw = $parsed['stream'];
+            $filter = $parsed['dict']['Filter'] ?? '';
+            if (stripos($filter, 'FlateDecode') !== false && function_exists('gzuncompress')) {
+                $dec = @gzuncompress($raw);
+                if ($dec !== false) {
+                    $raw = $dec;
+                } elseif (function_exists('gzinflate')) {
+                    $dec = @gzinflate($raw);
+                    if ($dec !== false) {
+                        $raw = $dec;
+                    }
+                }
+            }
+            if ($raw === '' || strlen($raw) > 524288) {
+                continue;
+            }
+
+            // Track simple vertical affine CTM (sy, ty) and stroke color (r, g, b)
+            $stack = [];
+            $sy = 1.0;
+            $ty = 0.0;
+            $sx = 1.0;
+            $isBlueStroke = false;
+            $isBlueFill = false;
+            $tmY = 0.0;
+            $lastMoveX = null;
+            $lastMoveY = null;
+
+            $lines = preg_split('/\r\n|\r|\n/', $raw);
+            foreach ($lines as $line) {
+                $line = trim($line);
+                if ($line === '') {
+                    continue;
+                }
+
+                // Graphics state save/restore on standalone lines
+                if ($line === 'q') {
+                    $stack[] = [$sx, $sy, $ty, $isBlueStroke, $isBlueFill];
+                    continue;
+                }
+                if ($line === 'Q') {
+                    if (!empty($stack)) {
+                        [$sx, $sy, $ty, $isBlueStroke, $isBlueFill] = array_pop($stack);
+                    }
+                    continue;
+                }
+
+                // CTM transform (a b c d e f cm)
+                if (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+cm\b/', $line, $cm)) {
+                    $a = (float) $cm[1];
+                    $d = (float) $cm[4];
+                    $f = (float) $cm[6];
+                    if (abs($a) > 0.0001 && abs($d) > 0.0001) {
+                        $ty = $sy * $f + $ty;
+                        $sy = $sy * $d;
+                        $sx = $sx * $a;
+                    }
+                }
+
+                // Stroke / fill color
+                if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+RG\b/', $line, $rgm)) {
+                    $r = (float) $rgm[1];
+                    $g = (float) $rgm[2];
+                    $b = (float) $rgm[3];
+                    $isBlueStroke = ($b >= 0.35 && $b > ($r + 0.15));
+                }
+                if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+rg\b/', $line, $rgm)) {
+                    $r = (float) $rgm[1];
+                    $g = (float) $rgm[2];
+                    $b = (float) $rgm[3];
+                    $isBlueFill = ($b >= 0.35 && $b > ($r + 0.15));
+                }
+
+                // Wide horizontal blue rule: x1 y1 m x2 y2 l S
+                if ($isBlueStroke && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm)) {
+                    $lx1 = (float) $lm[1];
+                    $ly1 = (float) $lm[2];
+                    $lx2 = (float) $lm[3];
+                    $ly2 = (float) $lm[4];
+                    $py1 = $sy * $ly1 + $ty;
+                    $py2 = $sy * $ly2 + $ty;
+                    $w = abs($sx * ($lx2 - $lx1));
+                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50) && $py1 <= $zoneTop && $py1 >= $zoneBot) {
+                        $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                    }
+                } elseif (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s*$/', $line, $mm)) {
+                    $lastMoveX = (float) $mm[1];
+                    $lastMoveY = (float) $mm[2];
+                } elseif ($isBlueStroke && $lastMoveY !== null && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm2)) {
+                    $lx2 = (float) $lm2[1];
+                    $ly2 = (float) $lm2[2];
+                    $py1 = $sy * $lastMoveY + $ty;
+                    $py2 = $sy * $ly2 + $ty;
+                    $w = abs($sx * ($lx2 - $lastMoveX));
+                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50) && $py1 <= $zoneTop && $py1 >= $zoneBot) {
+                        $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                    }
+                    $lastMoveY = null;
+                }
+
+                // Wide thin blue rectangle rule: x y w h re f
+                if ($isBlueFill && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+re\b/', $line, $rem)) {
+                    $ry = (float) $rem[2];
+                    $rw = abs($sx * (float) $rem[3]);
+                    $rh = abs($sy * (float) $rem[4]);
+                    $py = $sy * $ry + $ty;
+                    if ($rw >= ($pageW * 0.50) && $rh <= 5.0 && $py <= $zoneTop && $py >= $zoneBot) {
+                        $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py : min($lowestLegacyRuleY, $py);
+                    }
+                }
+
+                // Text matrix / positioning
+                if (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+Tm\b/', $line, $tmm)) {
+                    $tmY = (float) $tmm[6];
+                } elseif (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+Td\b/', $line, $tdm)) {
+                    $tmY += (float) $tdm[2];
+                }
+
+                // Check literal text strings inside the header zone
+                if (strpos($line, '(') !== false && (strpos($line, 'Tj') !== false || strpos($line, 'TJ') !== false)) {
+                    $pageY = $sy * $tmY + $ty;
+                    if ($pageY <= $zoneTop && $pageY >= $zoneBot) {
+                        if (preg_match_all('/\(([^()]*)\)/', $line, $sm)) {
+                            $txt = strtolower(implode('', $sm[1]));
+                            if (strpos($txt, 'research article') !== false || strpos($txt, 'received:') !== false) {
+                                $safetyTopY = ($safetyTopY === null) ? $pageY : max($safetyTopY, $pageY);
+                            } elseif (
+                                strpos($txt, 'hjparam publication') !== false ||
+                                strpos($txt, 'open access') !== false ||
+                                strpos($txt, 'peer reviewed') !== false ||
+                                strpos($txt, 'doi:') !== false ||
+                                strpos($txt, '10.xxxxx') !== false ||
+                                strpos($txt, 'issn:') !== false ||
+                                strpos($txt, 'pp. xx') !== false ||
+                                preg_match('/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s*[-–—]\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/iu', $txt)
+                            ) {
+                                $lowestLegacyTextY = ($lowestLegacyTextY === null) ? $pageY : min($lowestLegacyTextY, $pageY);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        $bottom = null;
+        if ($lowestLegacyRuleY !== null) {
+            $bottom = $lowestLegacyRuleY - 4.0;
+        } elseif ($lowestLegacyTextY !== null) {
+            $bottom = $lowestLegacyTextY - 12.0;
+        }
+
+        if ($bottom === null) {
+            return null;
+        }
+
+        if ($safetyTopY !== null) {
+            $bottom = max($bottom, $safetyTopY + 8.0);
+        }
+
+        return $bottom;
     }
 
     protected function resolveDisplayPages(int $pageNum, int $totalPages, string $pagesRange): array
