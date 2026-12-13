@@ -24,7 +24,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PureDocxPdfService
 {
-    protected const RENDERER_VERSION = 'pure_v4';
+    protected const RENDERER_VERSION = 'pure_v5';
 
     protected const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     protected const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -218,10 +218,11 @@ class PureDocxPdfService
         // Ensure body margins clear header and footer cleanly
         if ($this->headerData !== null) {
             $this->mTop = max($this->mTop, $this->mHeader + $this->headerData['height'] + 10.0);
+        } else {
+            // Auto-reserve top space for Image 1 standard journal header
+            $this->mTop = max($this->mTop, $this->mHeader + 52.0);
         }
-        if ($this->footerData !== null) {
-            $this->mBottom = max($this->mBottom, $this->mFooter + 24.0);
-        }
+        $this->mBottom = max($this->mBottom, $this->mFooter + 24.0);
 
         // Start Page 1
         $this->addPage();
@@ -314,9 +315,11 @@ class PureDocxPdfService
             $this->drawWatermark();
         }
 
-        // Draw running header
+        // Draw running header (either DOCX header or auto-generated Image 1 journal header)
         if ($this->headerData !== null) {
             $this->drawRunningHeader();
+        } else {
+            $this->drawDefaultImage1Header();
         }
     }
 
@@ -377,6 +380,69 @@ class PureDocxPdfService
         $this->pages[$this->pageCount] .= $cmd . "\n";
     }
 
+    /**
+     * Prepare a temporary patched .docx file with journal/article placeholders replaced
+     * so external converters (LibreOffice / DomPDF) also render complete metadata.
+     */
+    public static function preparePatchedDocx(string $sourcePathOrBytes, bool $isBinary = false, array $meta = []): ?string
+    {
+        if (!class_exists(\ZipArchive::class)) {
+            return null;
+        }
+
+        $tmpDocx = null;
+        try {
+            $tmpDocx = sys_get_temp_dir() . '/hjparam_patched_' . md5(($isBinary ? md5($sourcePathOrBytes) : $sourcePathOrBytes) . '_' . json_encode($meta)) . '.docx';
+            if ($isBinary) {
+                if (empty($sourcePathOrBytes) || !str_starts_with($sourcePathOrBytes, 'PK')) {
+                    return null;
+                }
+                @file_put_contents($tmpDocx, $sourcePathOrBytes);
+            } else {
+                if (empty($sourcePathOrBytes) || !file_exists($sourcePathOrBytes)) {
+                    return null;
+                }
+                @copy($sourcePathOrBytes, $tmpDocx);
+            }
+
+            if (!file_exists($tmpDocx)) {
+                return null;
+            }
+
+            $zip = new \ZipArchive();
+            if ($zip->open($tmpDocx) !== true) {
+                @unlink($tmpDocx);
+                return null;
+            }
+
+            $helper = new self();
+            $helper->meta = $meta;
+
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $name = $zip->getNameIndex($i);
+                if (preg_match('#^word/(document|header\d+|footer\d+)\.xml$#i', $name)) {
+                    $xml = $zip->getFromIndex($i);
+                    if ($xml) {
+                        $dom = new \DOMDocument();
+                        $dom->preserveWhiteSpace = false;
+                        if (@$dom->loadXML($xml)) {
+                            $helper->replacePlaceholdersInDom($dom);
+                            $zip->addFromString($name, $dom->saveXML());
+                        }
+                    }
+                }
+            }
+
+            $zip->close();
+            return $tmpDocx;
+        } catch (\Throwable $e) {
+            if ($tmpDocx && file_exists($tmpDocx)) {
+                @unlink($tmpDocx);
+            }
+            return null;
+        }
+    }
+
     // =========================================================================
     // AUTOMATIC TEMPLATE PLACEHOLDER REPLACEMENT ([Journal Name], ISSN, VOL/ISSUE, DOI)
     // =========================================================================
@@ -409,9 +475,27 @@ class PureDocxPdfService
             foreach ($tNodes as $tn) {
                 $combined .= $tn->textContent;
             }
+
+            // Preserve green "HJPARAM" + gray "Publication | Open Access..." split across two runs
+            if (preg_match('/HJPARAM\s+Publication\b/i', $combined)) {
+                foreach ($tNodes as $idx => $tn) {
+                    if ($idx > 0 && preg_match('/^\s*Publication\b/i', $tn->textContent)) {
+                        $prevTxt = $tNodes->item($idx - 1)?->textContent ?? '';
+                        if (stripos($prevTxt, 'HJPARAM') !== false) {
+                            $tn->textContent = preg_replace('/^(\s*)Publication\b/i', '$1Intellectual Services & Technology', $tn->textContent);
+                        }
+                    }
+                }
+                // Recompute combined after targeted run fix
+                $combined = '';
+                foreach ($tNodes as $tn) {
+                    $combined .= $tn->textContent;
+                }
+            }
+
             $updated = $this->applyMetadataPlaceholders($combined);
             if ($updated !== $combined) {
-                // Only collapse runs in paragraphs where a split placeholder existed
+                // Only collapse runs in paragraphs where a split placeholder still existed
                 $first = true;
                 foreach ($tNodes as $tn) {
                     if ($first) {
@@ -436,8 +520,33 @@ class PureDocxPdfService
             $text = preg_replace('/\[\s*Journal\s+Name\s*\]/i', $this->meta['journal_title'], $text);
         }
 
-        // 2. Replace template ISSN placeholder (XXXX-XXXX) ONLY if still placeholder
-        if (!empty($this->meta['issn']) && stripos($text, 'XXXX') !== false) {
+        // 1b. Replace legacy publisher name with complete corporate name: HJPARAM Intellectual Services & Technology
+        $publisherName = $this->meta['publisher_name'] ?? 'HJPARAM Intellectual Services & Technology';
+        $text = preg_replace('/\bHJPARAM\s+Publication\b/i', $publisherName, $text);
+        $text = preg_replace('/^(\s*)Publication(\s*\|\s*Open\s+Access\b)/i', '$1Intellectual Services & Technology$2', $text);
+
+        // 1c. Sync copyright year in footer if template still shows another year
+        if (!empty($this->meta['year'])) {
+            $year = $this->meta['year'];
+            $text = preg_replace('/(©|\(c\))\s*\d{4}(\s+The\s+Author)/iu', '$1 ' . $year . '$2', $text);
+        }
+
+        // 2. Replace template dates FIRST (before generic Month YYYY replacement!)
+        if (!empty($this->meta['received_date'])) {
+            $text = preg_replace('/Received:\s*DD\s+Month\s+YYYY/i', 'Received: ' . $this->meta['received_date'], $text);
+        }
+        if (!empty($this->meta['revised_date'])) {
+            $text = preg_replace('/Revised:\s*DD\s+Month\s+YYYY/i', 'Revised: ' . $this->meta['revised_date'], $text);
+        }
+        if (!empty($this->meta['accepted_date'])) {
+            $text = preg_replace('/Accepted:\s*DD\s+Month\s+YYYY/i', 'Accepted: ' . $this->meta['accepted_date'], $text);
+        }
+        if (!empty($this->meta['published_date'])) {
+            $text = preg_replace('/Published:\s*DD\s+Month\s+YYYY/i', 'Published: ' . $this->meta['published_date'], $text);
+        }
+
+        // 3. Replace template ISSN placeholder (XXXX-XXXX) ONLY if a real ISSN exists
+        if (!empty($this->meta['issn']) && stripos($this->meta['issn'], 'XXXX') === false && stripos($text, 'XXXX') !== false) {
             $issn = $this->meta['issn'];
             if (stripos($issn, 'online') !== false || stripos($issn, 'applied') !== false) {
                 $text = preg_replace('/ISSN:\s*XXXX-XXXX\s*\(Online\)/i', 'ISSN: ' . $issn, $text);
@@ -446,16 +555,25 @@ class PureDocxPdfService
             }
         }
 
-        // 3. Replace template Vol. X, Issue X placeholder ONLY if still placeholder
+        // 4. Replace template Vol. X, Issue X, Month Year, pp. XX–XX placeholders
         if (!empty($this->meta['volume']) && !empty($this->meta['issue'])) {
             $vol = $this->meta['volume'];
             $iss = $this->meta['issue'];
+            $month = trim((string) ($this->meta['month'] ?? date('F')));
             $year = $this->meta['year'] ?? date('Y');
-            $text = preg_replace('/Vol\.\s*X,\s*Issue\s*X,\s*\d{4},\s*pp\.\s*XX[\x{2013}\x{2014}-]XX/iu', "Vol. {$vol}, Issue {$iss} ({$year})", $text);
-            $text = preg_replace('/Vol\.\s*X,\s*Issue\s*X/i', "Vol. {$vol}, Issue {$iss}", $text);
+            $pages = trim((string) ($this->meta['pages'] ?? '01–08'));
+            $monthYear = trim(($month !== '' && strcasecmp($month, 'Regular') !== 0 ? ($month . ' ') : '') . $year);
+            $volLineFull = "Vol. {$vol}, Issue {$iss} ({$monthYear}), pp. {$pages}";
+
+            $text = preg_replace('/Vol\.\s*X,\s*Issue\s*X\s*\(\s*Month\s+YYYY\s*\)\s*,?\s*pp\.\s*XX[\x{2013}\x{2014}-]XX/iu', $volLineFull, $text);
+            $text = preg_replace('/Vol\.\s*X,\s*Issue\s*X\s*,\s*(?:Month\s+YYYY|\d{4})\s*,\s*pp\.\s*XX[\x{2013}\x{2014}-]XX/iu', $volLineFull, $text);
+            $text = preg_replace('/Vol\.\s*X,\s*Issue\s*X\s*,\s*(?:Month\s+YYYY|\d{4})/iu', "Vol. {$vol}, Issue {$iss} ({$monthYear})", $text);
+            $text = preg_replace('/Vol\.\s*X,\s*Issue\s*X/iu', "Vol. {$vol}, Issue {$iss}", $text);
+            $text = preg_replace('/pp\.\s*XX[\x{2013}\x{2014}-]XX/iu', "pp. {$pages}", $text);
+            $text = preg_replace('/\bMonth\s+YYYY\b/i', $monthYear, $text);
         }
 
-        // 4. Replace template DOI placeholder (10.XXXXX/hjparam.XXXX) ONLY if still placeholder
+        // 5. Replace template DOI placeholder (10.XXXXX/hjparam.XXXX) ONLY if still placeholder
         if (!empty($this->meta['doi']) && stripos($text, 'XXXXX') !== false) {
             $text = preg_replace('/10\.X+\/hjparam\.X+/i', $this->meta['doi'], $text);
         }
@@ -513,12 +631,117 @@ class PureDocxPdfService
             }
         }
 
-        if (!empty($items)) {
+        if (!empty($items) && (trim($root->textContent) !== '' || $this->nodeHasDrawing($root))) {
             $this->headerData = [
                 'items' => $items,
                 'height' => max(24.0, $estH),
             ];
         }
+    }
+
+    /**
+     * Draw standard HJPARAM Image 1 Header when a DOCX manuscript lacks a custom header.
+     */
+    protected function drawDefaultImage1Header(): void
+    {
+        $savedY = $this->currentY;
+        $savedCol = $this->currentCol;
+        $savedCols = $this->numCols;
+
+        $this->numCols = 1;
+        $this->currentCol = 0;
+
+        $xLeft = $this->mLeft;
+        $xRight = $this->pageW - $this->mRight;
+        $topY = $this->pageH - $this->mHeader;
+
+        // Embed shield logo from public/images/logo.png
+        $logoKey = null;
+        $logoCandidates = [
+            public_path('images/logo.png'),
+            base_path('public/images/logo.png'),
+        ];
+        foreach ($logoCandidates as $lp) {
+            if ($lp && file_exists($lp)) {
+                $logoKey = $this->embedDiskImage($lp);
+                if ($logoKey) break;
+            }
+        }
+
+        $textLeftX = $xLeft;
+        if ($logoKey) {
+            $logoW = 24.0;
+            $logoH = 28.0;
+            $this->append(sprintf("q %.2F 0 0 %.2F %.2F %.2F cm /%s Do Q", $logoW, $logoH, $xLeft, $topY - $logoH, $logoKey));
+            $textLeftX = $xLeft + 30.0;
+        }
+
+        $journalTitle = $this->meta['journal_title'] ?? 'HJPARAM International Journal';
+        $vol = $this->meta['volume'] ?? '1';
+        $iss = $this->meta['issue'] ?? '1';
+        $month = trim((string) ($this->meta['month'] ?? date('F')));
+        $year = $this->meta['year'] ?? date('Y');
+        $pages = trim((string) ($this->meta['pages'] ?? '01–08'));
+        $monthYear = trim(($month !== '' && strcasecmp($month, 'Regular') !== 0 ? ($month . ' ') : '') . $year);
+        $issn = $this->meta['issn'] ?? 'XXXX-XXXX';
+        $issnText = (stripos($issn, 'online') !== false || stripos($issn, 'applied') !== false)
+            ? ('ISSN: ' . $issn)
+            : ("ISSN: {$issn} (Online)");
+        $volLine = "Vol. {$vol}, Issue {$iss} ({$monthYear}), pp. {$pages}";
+        $doiLine = 'DOI: ' . ($this->meta['doi'] ?? '10.XXXXX/hjparam.XXXX');
+
+        // Right-aligned metadata lines
+        $rSize = 7.5;
+        $w1 = $this->measureString($issnText, 'F1', $rSize);
+        $w2 = $this->measureString($volLine, 'F1', $rSize);
+        $w3 = $this->measureString($doiLine, 'F1', $rSize);
+        $rightBlockW = max($w1, $w2, $w3, 125.0);
+
+        $this->append($this->pdfTextCmd($xRight - $w1, $topY - 8.0, $issnText, 'F1', $rSize, 0.333, 0.333, 0.333));
+        $this->append($this->pdfTextCmd($xRight - $w2, $topY - 17.5, $volLine, 'F1', $rSize, 0.333, 0.333, 0.333));
+        $this->append($this->pdfTextCmd($xRight - $w3, $topY - 27.0, $doiLine, 'F1', $rSize, 0.333, 0.333, 0.333));
+
+        // Left: Complete Journal Name (wrap cleanly if very long so full name always appears)
+        $leftMaxW = max(120.0, ($xRight - $rightBlockW - 12.0) - $textLeftX);
+        $titleSize = 10.5;
+        $titleLines = $this->wrapSimpleText($journalTitle, 'F2', $titleSize, $leftMaxW);
+        $titleY = $topY - 10.0;
+        foreach (array_slice($titleLines, 0, 2) as $tIdx => $tLine) {
+            $this->append($this->pdfTextCmd($textLeftX, $titleY - ($tIdx * 12.0), $tLine, 'F2', $titleSize, 0.004, 0.267, 0.545));
+        }
+
+        $subY = $titleY - ((min(2, count($titleLines)) - 1) * 12.0) - 12.0;
+        $pGreen = 'HJPARAM';
+        $pGray = ' Intellectual Services & Technology | Open Access | Peer Reviewed';
+        $gw = $this->measureString($pGreen, 'F2', 7.5);
+        $this->append($this->pdfTextCmd($textLeftX, $subY, $pGreen, 'F2', 7.5, 0.353, 0.620, 0.227));
+        $this->append($this->pdfTextCmd($textLeftX + $gw, $subY, $pGray, 'F1', 7.5, 0.333, 0.333, 0.333));
+
+        $ruleY = min($topY - 33.0, $subY - 7.0);
+        $this->append(sprintf("1.50 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $ruleY, $xRight, $ruleY));
+
+        $this->numCols = $savedCols;
+        $this->currentCol = $savedCol;
+        $this->currentY = $savedY;
+    }
+
+    protected function wrapSimpleText(string $text, string $font, float $size, float $maxW): array
+    {
+        $words = preg_split('/\s+/u', trim($text), -1, PREG_SPLIT_NO_EMPTY);
+        if (empty($words)) return [''];
+        $lines = [];
+        $cur = '';
+        foreach ($words as $w) {
+            $cand = $cur === '' ? $w : ($cur . ' ' . $w);
+            if ($this->measureString($cand, $font, $size) <= $maxW || $cur === '') {
+                $cur = $cand;
+            } else {
+                $lines[] = $cur;
+                $cur = $w;
+            }
+        }
+        if ($cur !== '') $lines[] = $cur;
+        return $lines;
     }
 
     protected function drawRunningHeader(): void
@@ -644,18 +867,76 @@ class PureDocxPdfService
             break; // primary footer paragraph
         }
 
-        $this->footerData = [
-            'borderColor' => $borderColor,
-            'borderWidth' => $borderWidth,
-            'segments' => $segments,
-            'hasPageField' => $hasPageField,
-        ];
+        if (!empty($segments[0]) || !empty($segments[1]) || !empty($segments[2]) || $hasPageField) {
+            $this->footerData = [
+                'borderColor' => $borderColor,
+                'borderWidth' => $borderWidth,
+                'segments' => $segments,
+                'hasPageField' => $hasPageField,
+            ];
+        }
+    }
+
+    protected function resolveDisplayPageNumbers(int $pageNum, int $totalPages): array
+    {
+        if (!empty($this->meta['pages']) && preg_match('/^\s*(\d+)\s*[-–—]\s*(\d+)\s*$/u', (string) $this->meta['pages'], $m)) {
+            $startPage = (int) $m[1];
+            $endPage = (int) $m[2];
+            if ($startPage >= 1 && $endPage >= $startPage) {
+                $displayPage = $startPage + $pageNum - 1;
+                $displayTotal = ($endPage - $startPage + 1 === $totalPages) ? $endPage : ($startPage + $totalPages - 1);
+                return [$displayPage, $displayTotal];
+            }
+        }
+        return [$pageNum, $totalPages];
+    }
+
+    protected function buildDefaultImage2FooterStream(int $pageNum, int $totalPages): string
+    {
+        [$displayPage, $displayTotal] = $this->resolveDisplayPageNumbers($pageNum, $totalPages);
+        $year = $this->meta['year'] ?? date('Y');
+        $publisherName = $this->meta['publisher_name'] ?? 'HJPARAM Intellectual Services & Technology';
+
+        $out = '';
+        $y = $this->mFooter;
+        $xLeft = $this->mLeft;
+        $xRight = $this->pageW - $this->mRight;
+        $size = 7.5;
+
+        // Top subtle teal/slate divider rule
+        $out .= sprintf("0.60 w 0.153 0.659 0.643 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $y + 11.0, $xRight, $y + 11.0);
+
+        // Left: https://hjparam.com (blue)
+        $leftTxt = 'https://hjparam.com';
+        $out .= $this->pdfTextCmd($xLeft, $y, $leftTxt, 'F1', $size, 0.106, 0.373, 0.659);
+        $lw = $this->measureString($leftTxt, 'F1', $size);
+        $out .= sprintf("0.40 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $y - 1.5, $xLeft + $lw, $y - 1.5);
+
+        // Center: copyright notice with complete publisher name
+        $centerTxt = "© {$year} The Author(s). Published by {$publisherName} under CC BY 4.0";
+        $cw = $this->measureString($centerTxt, 'F1', $size);
+        $cx = max($xLeft + $lw + 8.0, ($this->pageW - $cw) / 2.0);
+        $out .= $this->pdfTextCmd($cx, $y, $centerTxt, 'F1', $size, 0.333, 0.333, 0.333);
+
+        // Right: Page X of Y
+        $p1 = 'Page ';
+        $p2 = (string) $displayPage;
+        $p3 = ' of ' . (string) $displayTotal;
+        $w1 = $this->measureString($p1, 'F1', $size);
+        $w2 = $this->measureString($p2, 'F2', $size);
+        $w3 = $this->measureString($p3, 'F1', $size);
+        $sx = $xRight - ($w1 + $w2 + $w3);
+        $out .= $this->pdfTextCmd($sx, $y, $p1, 'F1', $size, 0.333, 0.333, 0.333);
+        $out .= $this->pdfTextCmd($sx + $w1, $y, $p2, 'F2', $size, 0.004, 0.267, 0.545);
+        $out .= $this->pdfTextCmd($sx + $w1 + $w2, $y, $p3, 'F1', $size, 0.333, 0.333, 0.333);
+
+        return $out;
     }
 
     protected function buildFooterStream(int $pageNum, int $totalPages): string
     {
         if (!$this->footerData) {
-            return '';
+            return $this->buildDefaultImage2FooterStream($pageNum, $totalPages);
         }
 
         $out = '';
@@ -702,10 +983,11 @@ class PureDocxPdfService
 
         // Right segment (dynamic Page X of Y if page field present)
         if (!empty($this->footerData['hasPageField'])) {
+            [$displayPage, $displayTotal] = $this->resolveDisplayPageNumbers($pageNum, $totalPages);
             $size = 7.5;
             $p1 = 'Page ';
-            $p2 = (string) $pageNum;
-            $p3 = ' of ' . (string) $totalPages;
+            $p2 = (string) $displayPage;
+            $p3 = ' of ' . (string) $displayTotal;
             $w1 = $this->measureString($p1, 'F1', $size);
             $w2 = $this->measureString($p2, 'F2', $size);
             $w3 = $this->measureString($p3, 'F1', $size);
@@ -1488,6 +1770,16 @@ class PureDocxPdfService
             }
 
             $sumRaw = array_sum($rawCellWidths);
+
+            // Ensure 3-column HJPARAM header (logo | title+subtitle | ISSN/Vol/DOI) fits cleanly on single lines
+            if ($isHeaderFooter && $numTcs === 3 && $rawCellWidths[1] >= 240.0 && $rawCellWidths[2] > 0.0 && $rawCellWidths[2] <= 185.0) {
+                $logoTarget = min($rawCellWidths[0], 34.0);
+                $rightTarget = 160.0;
+                $totalHeaderW = array_sum($rawCellWidths);
+                $rawCellWidths[0] = $logoTarget;
+                $rawCellWidths[2] = $rightTarget;
+                $rawCellWidths[1] = max(240.0, $totalHeaderW - $logoTarget - $rightTarget);
+            }
             $cells = [];
             $rowH = 10.0;
             $offsetX = 0.0;
@@ -1694,8 +1986,32 @@ class PureDocxPdfService
             return null;
         }
 
-        $ext = strtolower(pathinfo($zipPath, PATHINFO_EXTENSION));
+        return $this->embedImageBytes($zipPath, $bytes, strtolower(pathinfo($zipPath, PATHINFO_EXTENSION)));
+    }
 
+    protected function embedDiskImage(string $diskPath): ?string
+    {
+        $cacheKey = 'disk:' . $diskPath;
+        if (array_key_exists($cacheKey, $this->mediaToImageKey)) {
+            return $this->mediaToImageKey[$cacheKey];
+        }
+
+        if (!file_exists($diskPath) || !is_readable($diskPath)) {
+            $this->mediaToImageKey[$cacheKey] = null;
+            return null;
+        }
+
+        $bytes = @file_get_contents($diskPath);
+        if (!$bytes) {
+            $this->mediaToImageKey[$cacheKey] = null;
+            return null;
+        }
+
+        return $this->embedImageBytes($cacheKey, $bytes, strtolower(pathinfo($diskPath, PATHINFO_EXTENSION)));
+    }
+
+    protected function embedImageBytes(string $cacheKey, string $bytes, string $ext): ?string
+    {
         // 1. Native JPEG embedding (/DCTDecode) — works even without GD
         if (in_array($ext, ['jpg', 'jpeg'], true) || str_starts_with($bytes, "\xFF\xD8\xFF")) {
             $info = @getimagesizefromstring($bytes);
@@ -1710,7 +2026,7 @@ class PureDocxPdfService
                     'filter' => '/DCTDecode',
                     'data' => $bytes,
                 ];
-                $this->mediaToImageKey[$zipPath] = $key;
+                $this->mediaToImageKey[$cacheKey] = $key;
                 return $key;
             }
         }
@@ -1758,13 +2074,13 @@ class PureDocxPdfService
                         'filter' => '/DCTDecode',
                         'data' => $jpgBytes,
                     ];
-                    $this->mediaToImageKey[$zipPath] = $key;
+                    $this->mediaToImageKey[$cacheKey] = $key;
                     return $key;
                 }
             }
         }
 
-        $this->mediaToImageKey[$zipPath] = null;
+        $this->mediaToImageKey[$cacheKey] = null;
         return null;
     }
 

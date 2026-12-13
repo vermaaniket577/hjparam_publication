@@ -95,14 +95,36 @@ class ArticleController extends Controller
             }
         }
 
+        $issueMonth = $volume && $volume->month ? $volume->month : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('F') : date('F'));
         $issueYear = $volume && $volume->year ? $volume->year : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('Y') : date('Y'));
+        $pagesRange = $article->formatted_pages;
+        $receivedDate = $article->submitted_at
+            ? \Carbon\Carbon::parse($article->submitted_at)->format('d F Y')
+            : ($article->created_at ? \Carbon\Carbon::parse($article->created_at)->format('d F Y') : '15 October 2026');
+        $acceptedDate = $article->accepted_at
+            ? \Carbon\Carbon::parse($article->accepted_at)->format('d F Y')
+            : ($article->published_at ? \Carbon\Carbon::parse($article->published_at)->format('d F Y') : date('d F Y'));
+        $revisedDate = $article->accepted_at
+            ? \Carbon\Carbon::parse($article->accepted_at)->subDays(7)->format('d F Y')
+            : ($article->submitted_at ? \Carbon\Carbon::parse($article->submitted_at)->addDays(15)->format('d F Y') : date('d F Y'));
+        $publishedDate = $article->published_at
+            ? \Carbon\Carbon::parse($article->published_at)->format('d F Y')
+            : date('d F Y');
+
         $articleMeta = [
-            'journal_title' => $journal ? $journal->title : 'HJPARAM Publication',
-            'issn' => $journal && !empty($journal->issn) ? $journal->issn : 'Applied (Online)',
+            'journal_title' => $journal ? $journal->title : 'HJPARAM International Journal',
+            'publisher_name' => 'HJPARAM Intellectual Services & Technology',
+            'issn' => ($journal && !empty($journal->issn)) ? $journal->issn : 'XXXX-XXXX',
             'volume' => $volNum,
             'issue' => $issNum,
+            'month' => $issueMonth,
             'year' => $issueYear,
-            'doi' => $article->doi ?? '',
+            'pages' => $pagesRange,
+            'doi' => !empty($article->doi) ? $article->doi : ('10.XXXXX/hjparam.' . $article->id),
+            'received_date' => $receivedDate,
+            'revised_date' => $revisedDate,
+            'accepted_date' => $acceptedDate,
+            'published_date' => $publishedDate,
         ];
 
         // 4. Priority 3: Convert uploaded Word document (.docx / .doc) on disk to a faithful PDF
@@ -111,7 +133,7 @@ class ArticleController extends Controller
         if ($wordPath && file_exists($wordPath)) {
             // 4a. Headless LibreOffice if installed and allowed on server
             try {
-                $loPdf = DocxConverterService::convert($wordPath);
+                $loPdf = DocxConverterService::convert($wordPath, $articleMeta);
                 if ($loPdf && file_exists($loPdf)) {
                     return response()->file($loPdf, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
@@ -137,7 +159,7 @@ class ArticleController extends Controller
 
             // 4c. DomPDF HTML converter fallback if installed
             try {
-                $domPdfPath = DocxToPdfService::convert($wordPath, false);
+                $domPdfPath = DocxToPdfService::convert($wordPath, false, $articleMeta);
                 if ($domPdfPath && file_exists($domPdfPath)) {
                     return response()->file($domPdfPath, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
@@ -165,7 +187,7 @@ class ArticleController extends Controller
             }
 
             try {
-                $domPdfPath = DocxToPdfService::convert($binStr, true);
+                $domPdfPath = DocxToPdfService::convert($binStr, true, $articleMeta);
                 if ($domPdfPath && file_exists($domPdfPath)) {
                     return response()->file($domPdfPath, array_merge($noCacheHeaders, [
                         'Content-Type' => 'application/pdf',
@@ -186,20 +208,18 @@ class ArticleController extends Controller
             $bodyElements = AcademicPdfService::extractDocxElements($binStr);
         }
 
-        $issueMonth = $volume && $volume->month ? $volume->month : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('F') : 'Regular');
-        $issueYear = $volume && $volume->year ? $volume->year : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('Y') : date('Y'));
-
         try {
             $academicPdf = new AcademicPdfService();
             $pdfBytes = $academicPdf->generate([
                 'title' => $article->title,
-                'journal_title' => $journal ? $journal->title : 'HJPARAM Publication',
+                'journal_title' => $journal ? $journal->title : 'HJPARAM International Journal',
                 'volume' => $volNum,
                 'issue' => $issNum,
                 'month' => $issueMonth,
                 'year' => $issueYear,
-                'issn' => $journal ? ($journal->issn ?: 'Applied (Online)') : 'Applied (Online)',
-                'doi' => $article->doi ?? '',
+                'pages' => $pagesRange,
+                'issn' => ($journal && !empty($journal->issn)) ? $journal->issn : 'XXXX-XXXX',
+                'doi' => $articleMeta['doi'],
                 'authors' => $article->authors->map(function ($a) {
                     return [
                         'name' => $a->name,
@@ -214,9 +234,10 @@ class ArticleController extends Controller
                 'abstract' => $article->abstract,
                 'keywords' => $article->keywords,
                 'body_elements' => $bodyElements,
-                'received_date' => $article->submitted_at ? \Carbon\Carbon::parse($article->submitted_at)->format('d M Y') : '10 Jan 2026',
-                'accepted_date' => $article->accepted_at ? \Carbon\Carbon::parse($article->accepted_at)->format('d M Y') : '24 Jan 2026',
-                'published_date' => $article->published_at ? \Carbon\Carbon::parse($article->published_at)->format('d M Y') : date('d M Y'),
+                'received_date' => $receivedDate,
+                'revised_date' => $revisedDate,
+                'accepted_date' => $acceptedDate,
+                'published_date' => $publishedDate,
             ]);
 
             return response($pdfBytes, 200, array_merge($noCacheHeaders, [

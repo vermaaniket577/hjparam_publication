@@ -24,7 +24,7 @@ use Illuminate\Support\Str;
  */
 class DocxToPdfService
 {
-    protected const RENDERER_VERSION = 'v2';
+    protected const RENDERER_VERSION = 'v3';
 
     protected const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     protected const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -48,19 +48,21 @@ class DocxToPdfService
      * Convert a .docx file on disk (or raw .docx binary bytes) to a cached PDF file path.
      * Returns the absolute path to the generated PDF on success, or null on failure.
      */
-    public static function convert(string $sourcePathOrBytes, bool $isBinary = false): ?string
+    public static function convert(string $sourcePathOrBytes, bool $isBinary = false, array $meta = []): ?string
     {
         if (!class_exists(Dompdf::class) || !class_exists(\ZipArchive::class)) {
             return null;
         }
 
         $tempDocx = null;
+        $patchedDocx = null;
         try {
+            $metaHash = !empty($meta) ? ('_' . substr(md5(json_encode($meta)), 0, 10)) : '';
             if ($isBinary) {
                 if (empty($sourcePathOrBytes) || !str_starts_with($sourcePathOrBytes, "PK")) {
                     return null;
                 }
-                $hash = md5($sourcePathOrBytes);
+                $hash = md5($sourcePathOrBytes) . $metaHash;
                 $tempDocx = sys_get_temp_dir() . '/hjparam_docx_' . $hash . '_' . Str::random(4) . '.docx';
                 file_put_contents($tempDocx, $sourcePathOrBytes);
                 $docxPath = $tempDocx;
@@ -75,7 +77,14 @@ class DocxToPdfService
                     return null;
                 }
                 $docxPath = $sourcePathOrBytes;
-                $hash = md5($docxPath . '_' . filemtime($docxPath) . '_' . filesize($docxPath));
+                $hash = md5($docxPath . '_' . filemtime($docxPath) . '_' . filesize($docxPath)) . $metaHash;
+            }
+
+            if (!empty($meta)) {
+                $patchedDocx = PureDocxPdfService::preparePatchedDocx($docxPath, false, $meta);
+                if ($patchedDocx && file_exists($patchedDocx)) {
+                    $docxPath = $patchedDocx;
+                }
             }
 
             // Cache directory
@@ -98,6 +107,9 @@ class DocxToPdfService
             if ($tempDocx && file_exists($tempDocx)) {
                 @unlink($tempDocx);
             }
+            if ($patchedDocx && file_exists($patchedDocx)) {
+                @unlink($patchedDocx);
+            }
 
             if ($pdfBytes && str_starts_with($pdfBytes, '%PDF-')) {
                 @file_put_contents($cachedPdf, $pdfBytes);
@@ -115,6 +127,9 @@ class DocxToPdfService
             Log::error('DocxToPdfService conversion failed: ' . $e->getMessage());
             if ($tempDocx && file_exists($tempDocx)) {
                 @unlink($tempDocx);
+            }
+            if ($patchedDocx && file_exists($patchedDocx)) {
+                @unlink($patchedDocx);
             }
         }
 

@@ -31,7 +31,7 @@ class AcademicPdfService
 
         $this->addPage($data);
 
-        // Header block
+        // Header block (Image 1 format)
         $this->renderHeader($data);
 
         // Article Title
@@ -39,9 +39,6 @@ class AcademicPdfService
 
         // Authors & Affiliation
         $this->renderAuthors($data);
-
-        // Metadata box (Dates & DOI)
-        $this->renderMetadata($data);
 
         // Abstract & Keywords
         $this->renderAbstract($data);
@@ -145,49 +142,98 @@ class AcademicPdfService
         return $lines;
     }
 
-    protected function renderHeader(array $data): void
+    protected function drawImage1Header(array $data): float
     {
-        $w = $this->pageWidth - $this->marginLeft - $this->marginRight;
+        $xLeft = $this->marginLeft;
+        $xRight = $this->pageWidth - $this->marginRight;
+        $topY = $this->pageHeight - 24.0;
+
+        // Embed logo if available
+        $logoKey = $this->loadLogoXObject();
+        $textLeftX = $xLeft;
+        if ($logoKey) {
+            $logoW = 24.0;
+            $logoH = 28.0;
+            $this->appendToPage(sprintf("q %.2F 0 0 %.2F %.2F %.2F cm /%s Do Q", $logoW, $logoH, $xLeft, $topY - $logoH, $logoKey));
+            $textLeftX = $xLeft + 30.0;
+        }
+
         $journalTitle = $data['journal_title'] ?? 'HJPARAM International Journal';
         $volNum = $data['volume'] ?? '1';
         $issueNum = $data['issue'] ?? '1';
-        $issueMonth = $data['month'] ?? 'Regular';
+        $issueMonth = trim((string) ($data['month'] ?? date('F')));
         $issueYear = $data['year'] ?? date('Y');
-        $issn = $data['issn'] ?? 'Applied (Online)';
+        $pages = trim((string) ($data['pages'] ?? '01–08'));
+        $monthYear = trim(($issueMonth !== '' && strcasecmp($issueMonth, 'Regular') !== 0 ? ($issueMonth . ' ') : '') . $issueYear);
+        $issn = $data['issn'] ?? 'XXXX-XXXX';
+        $issnText = (stripos($issn, 'online') !== false || stripos($issn, 'applied') !== false)
+            ? ('ISSN: ' . $issn)
+            : ("ISSN: {$issn} (Online)");
+        $volLine = "Vol. {$volNum}, Issue {$issueNum} ({$monthYear}), pp. {$pages}";
+        $doiLine = 'DOI: ' . (!empty($data['doi']) ? $data['doi'] : '10.XXXXX/hjparam.XXXX');
 
-        // Top decorative accent bar
-        $this->drawRect($this->marginLeft, $this->currentY - 2, $w, 3, 0.12, 0.23, 0.54, true);
-        $this->currentY -= 16;
+        // Right-aligned metadata lines
+        $rSize = 7.5;
+        $w1 = strlen($issnText) * ($rSize * 0.48);
+        $w2 = strlen($volLine) * ($rSize * 0.48);
+        $w3 = strlen($doiLine) * ($rSize * 0.48);
+        $rightBlockW = max($w1, $w2, $w3, 130.0);
 
-        // Journal Title
-        $this->drawText($this->marginLeft, $this->currentY, $journalTitle, 'F2', 13.0, 0.12, 0.23, 0.54);
+        $this->drawText($xRight - $w1, $topY - 8.0, $issnText, 'F1', $rSize, 0.333, 0.333, 0.333);
+        $this->drawText($xRight - $w2, $topY - 17.5, $volLine, 'F1', $rSize, 0.333, 0.333, 0.333);
+        $this->drawText($xRight - $w3, $topY - 27.0, $doiLine, 'F1', $rSize, 0.333, 0.333, 0.333);
 
-        // Header right badges
-        $this->drawText($this->pageWidth - $this->marginRight - 130, $this->currentY + 2, 'HJPARAM ACADEMIC PRESS', 'F2', 8.0, 0.2, 0.2, 0.3);
-        $this->drawText($this->pageWidth - $this->marginRight - 130, $this->currentY - 9, 'OPEN ACCESS  •  PEER-REVIEWED', 'F2', 7.0, 0.08, 0.55, 0.25);
-        $this->currentY -= 14;
+        // Left: Complete Journal Title (wrapped if long)
+        $leftMaxW = max(120.0, ($xRight - $rightBlockW - 12.0) - $textLeftX);
+        $titleLines = $this->wrapText($journalTitle, $leftMaxW, 10.5);
+        $titleY = $topY - 10.0;
+        foreach (array_slice($titleLines, 0, 2) as $tIdx => $tLine) {
+            $this->drawText($textLeftX, $titleY - ($tIdx * 12.0), $tLine, 'F2', 10.5, 0.004, 0.267, 0.545);
+        }
 
-        // Sub-strip: Volume, Issue, ISSN
-        $metaStrip = "Volume {$volNum}  |  Issue No. {$issueNum}  |  {$issueMonth} {$issueYear}  |  ISSN: {$issn}";
-        $this->drawText($this->marginLeft, $this->currentY, $metaStrip, 'F1', 8.5, 0.35, 0.4, 0.48);
-        $this->currentY -= 8;
+        // Subtitle: green HJPARAM + gray Intellectual Services & Technology | Open Access | Peer Reviewed
+        $subY = $titleY - ((min(2, count($titleLines)) - 1) * 12.0) - 12.0;
+        $pGreen = 'HJPARAM';
+        $pGray = ' Intellectual Services & Technology | Open Access | Peer Reviewed';
+        $gw = strlen($pGreen) * (7.5 * 0.54);
+        $this->drawText($textLeftX, $subY, $pGreen, 'F2', 7.5, 0.353, 0.620, 0.227);
+        $this->drawText($textLeftX + $gw, $subY, $pGray, 'F1', 7.5, 0.333, 0.333, 0.333);
 
-        // Divider rule
-        $this->drawLine($this->marginLeft, $this->currentY, $this->pageWidth - $this->marginRight, $this->currentY, 0.8, 0.85, 0.9, 1.0);
-        $this->currentY -= 18;
+        $ruleY = min($topY - 33.0, $subY - 7.0);
+        $this->drawLine($xLeft, $ruleY, $xRight, $ruleY, 0.106, 0.373, 0.659, 1.5);
+
+        return $ruleY;
+    }
+
+    protected function renderHeader(array $data): void
+    {
+        $ruleY = $this->drawImage1Header($data);
+
+        // First-page RESEARCH ARTICLE green badge + Received / Revised / Accepted / Published dates
+        $badgeY = $ruleY - 15.0;
+        $badgeW = 86.0;
+        $badgeH = 12.0;
+        $this->drawRect($this->marginLeft, $badgeY - 2.5, $badgeW, $badgeH, 0.133, 0.616, 0.314, true);
+        $this->drawText($this->marginLeft + 5.0, $badgeY + 1.0, 'RESEARCH ARTICLE', 'F2', 7.0, 1.0, 1.0, 1.0);
+
+        $recDate = $data['received_date'] ?? '15 October 2026';
+        $revDate = $data['revised_date'] ?? '30 October 2026';
+        $accDate = $data['accepted_date'] ?? '20 November 2026';
+        $pubDate = $data['published_date'] ?? date('d F Y');
+
+        $datesStr = "Received: {$recDate}  |  Revised: {$revDate}  |  Accepted: {$accDate}  |  Published: {$pubDate}";
+        $this->drawText($this->marginLeft + $badgeW + 8.0, $badgeY + 1.0, $datesStr, 'F1', 7.2, 0.333, 0.333, 0.333);
+
+        $line2Y = $badgeY - 6.5;
+        $this->drawLine($this->marginLeft, $line2Y, $this->pageWidth - $this->marginRight, $line2Y, 0.80, 0.83, 0.87, 0.6);
+
+        $this->currentY = $line2Y - 16.0;
     }
 
     protected function renderRunningHeader(array $data): void
     {
-        $journalTitle = $data['journal_title'] ?? 'HJPARAM Publication';
-        $volNum = $data['volume'] ?? '1';
-        $issueNum = $data['issue'] ?? '1';
-        $year = $data['year'] ?? date('Y');
-
-        $headerText = "{$journalTitle}  •  Vol. {$volNum}, Issue {$issueNum} ({$year})";
-        $this->drawText($this->marginLeft, $this->pageHeight - 28, $headerText, 'F1', 8.0, 0.5, 0.55, 0.62);
-        $this->drawLine($this->marginLeft, $this->pageHeight - 32, $this->pageWidth - $this->marginRight, $this->pageHeight - 32, 0.85, 0.88, 0.92, 0.5);
-        $this->currentY = $this->pageHeight - 50;
+        $ruleY = $this->drawImage1Header($data);
+        $this->currentY = $ruleY - 16.0;
     }
 
     protected function renderTitle(string $title): void
@@ -648,6 +694,48 @@ class AcademicPdfService
         return null;
     }
 
+    protected function loadLogoXObject(): ?string
+    {
+        if (isset($this->images['Im1'])) {
+            return 'Im1';
+        }
+        try {
+            $candidates = [
+                public_path('images/logo.png'),
+                base_path('public/images/logo.png'),
+            ];
+            $logoPath = null;
+            foreach ($candidates as $lp) {
+                if ($lp && file_exists($lp) && is_readable($lp)) {
+                    $logoPath = $lp;
+                    break;
+                }
+            }
+            if ($logoPath && function_exists('imagecreatefromstring')) {
+                $raw = @file_get_contents($logoPath);
+                $im = $raw ? @imagecreatefromstring($raw) : false;
+                if ($im) {
+                    $w = imagesx($im);
+                    $h = imagesy($im);
+                    $canvas = imagecreatetruecolor($w, $h);
+                    $white = imagecolorallocate($canvas, 255, 255, 255);
+                    imagefilledrectangle($canvas, 0, 0, $w, $h, $white);
+                    imagecopy($canvas, $im, 0, 0, 0, 0, $w, $h);
+                    imagedestroy($im);
+                    ob_start();
+                    imagejpeg($canvas, null, 90);
+                    $jpgBytes = ob_get_clean();
+                    imagedestroy($canvas);
+                    if ($jpgBytes && str_starts_with($jpgBytes, "\xFF\xD8\xFF")) {
+                        $this->images['Im1'] = ['w' => $w, 'h' => $h, 'data' => $jpgBytes];
+                        return 'Im1';
+                    }
+                }
+            }
+        } catch (\Throwable $e) {}
+        return null;
+    }
+
     protected function compilePdf(array $data): string
     {
         $out = "%PDF-1.4\n";
@@ -668,6 +756,19 @@ class AcademicPdfService
         ];
 
         $nextObjId = $fontObjStart + count($fonts);
+
+        $xObjResStr = '';
+        foreach ($this->images as $imgKey => $img) {
+            $imgObjId = $nextObjId++;
+            $objects[$imgObjId] = sprintf(
+                "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream",
+                $img['w'],
+                $img['h'],
+                strlen($img['data']),
+                $img['data']
+            );
+            $xObjResStr .= sprintf("/%s %d 0 R ", $imgKey, $imgObjId);
+        }
 
         for ($p = 1; $p <= $this->pageCount; $p++) {
             $pageObjIds[$p] = $nextObjId++;
@@ -690,14 +791,44 @@ class AcademicPdfService
             $fIdx++;
         }
 
-        // Render each page
+        // Resolve page numbering offsets from pages range if provided (e.g. "33–40")
+        $startPage = 1;
+        $displayTotal = $this->pageCount;
+        if (!empty($data['pages']) && preg_match('/^\s*(\d+)\s*[-–—]\s*(\d+)\s*$/u', (string) $data['pages'], $pm)) {
+            $sp = (int) $pm[1];
+            $ep = (int) $pm[2];
+            if ($sp >= 1 && $ep >= $sp) {
+                $startPage = $sp;
+                $displayTotal = ($ep - $sp + 1 === $this->pageCount) ? $ep : ($sp + $this->pageCount - 1);
+            }
+        }
+
+        $xObjDict = $xObjResStr !== '' ? sprintf("/XObject << %s >>", $xObjResStr) : '';
+
+        // Render each page with Image 2 Footer
         for ($p = 1; $p <= $this->pageCount; $p++) {
             $footerY = 24.0;
-            $footerLine = sprintf("%.2F w 0.85 0.88 0.92 RG %.2F %.2F m %.2F %.2F l S\n", 0.5, $this->marginLeft, $footerY + 10, $this->pageWidth - $this->marginRight, $footerY + 10);
-            $footerNotice = sprintf("BT /F1 7.0 Tf 0.45 0.5 0.55 rg %.2F %.2F Td (%s) Tj ET\n", $this->marginLeft, $footerY + 2, $this->escape(sprintf("Copyright (c) %s Authors. Published by HJPARAM Publication under CC-BY 4.0. https://hjparam.com", $data['year'] ?? date('Y'))));
-            $pageNumStr = sprintf("BT /F2 8.0 Tf 0.3 0.35 0.45 rg %.2F %.2F Td (%s) Tj ET\n", $this->pageWidth - $this->marginRight - 55, $footerY + 2, sprintf("Page %d of %d", $p, $this->pageCount));
+            $xLeft = $this->marginLeft;
+            $xRight = $this->pageWidth - $this->marginRight;
+            $displayPage = $startPage + $p - 1;
+            $pubYear = $data['year'] ?? date('Y');
 
-            $streamContent = $this->pages[$p] . $footerLine . $footerNotice . $pageNumStr;
+            $footerLine = sprintf("0.60 w 0.153 0.659 0.643 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $footerY + 11.0, $xRight, $footerY + 11.0);
+            $urlTxt = 'https://hjparam.com';
+            $urlW = strlen($urlTxt) * (7.5 * 0.45);
+            $footerLeft = sprintf("BT /F1 7.5 Tf 0.106 0.373 0.659 rg %.2F %.2F Td (%s) Tj ET\n", $xLeft, $footerY + 1.0, $urlTxt);
+            $footerUrlLine = sprintf("0.40 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $footerY - 0.5, $xLeft + $urlW, $footerY - 0.5);
+
+            $centerTxt = sprintf("© %s The Author(s). Published by HJPARAM Intellectual Services & Technology under CC BY 4.0", $pubYear);
+            $centerW = strlen($centerTxt) * (7.5 * 0.44);
+            $centerX = max($xLeft + $urlW + 8.0, ($this->pageWidth - $centerW) / 2.0);
+            $footerNotice = sprintf("BT /F1 7.5 Tf 0.333 0.333 0.333 rg %.2F %.2F Td (%s) Tj ET\n", $centerX, $footerY + 1.0, $this->escape($centerTxt));
+
+            $pageLabel = sprintf("Page %d of %d", $displayPage, $displayTotal);
+            $pageLabelW = strlen($pageLabel) * (7.5 * 0.48);
+            $pageNumStr = sprintf("BT /F2 7.5 Tf 0.333 0.333 0.333 rg %.2F %.2F Td (%s) Tj ET\n", $xRight - $pageLabelW, $footerY + 1.0, $pageLabel);
+
+            $streamContent = $this->pages[$p] . $footerLine . $footerLeft . $footerUrlLine . $footerNotice . $pageNumStr;
             $compressedStream = function_exists('gzcompress') ? gzcompress($streamContent, 9) : null;
 
             if ($compressedStream !== null && strlen($compressedStream) < strlen($streamContent)) {
@@ -707,11 +838,12 @@ class AcademicPdfService
             }
 
             $objects[$pageObjIds[$p]] = sprintf(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2F %.2F] /Contents %d 0 R /Resources << /Font << %s >> >> >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2F %.2F] /Contents %d 0 R /Resources << /Font << %s >> %s >> >>",
                 $this->pageWidth,
                 $this->pageHeight,
                 $contentObjIds[$p],
-                $fontResStr
+                $fontResStr,
+                $xObjDict
             );
         }
 

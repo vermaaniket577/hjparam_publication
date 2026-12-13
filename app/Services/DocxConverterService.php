@@ -14,7 +14,7 @@ class DocxConverterService
      * Uses headless LibreOffice / soffice CLI if available and permitted on the server.
      * Caches the converted PDF for instant subsequent downloads.
      */
-    public static function convert(string $docxPath): ?string
+    public static function convert(string $docxPath, array $meta = []): ?string
     {
         if (empty($docxPath) || !file_exists($docxPath) || is_dir($docxPath)) {
             return null;
@@ -26,8 +26,9 @@ class DocxConverterService
             @mkdir($cacheDir, 0755, true);
         }
 
-        $hash = md5($docxPath . '_' . filemtime($docxPath));
-        $cachedPdf = $cacheDir . '/converted_' . $hash . '.pdf';
+        $metaHash = !empty($meta) ? ('_' . substr(md5(json_encode($meta)), 0, 10)) : '';
+        $hash = md5($docxPath . '_' . filemtime($docxPath)) . $metaHash;
+        $cachedPdf = $cacheDir . '/converted_v2_' . $hash . '.pdf';
 
         if (file_exists($cachedPdf) && filesize($cachedPdf) > 1000) {
             return $cachedPdf;
@@ -66,6 +67,9 @@ class DocxConverterService
             }
 
             if ($usableBinary && function_exists('exec')) {
+                $patchedTemp = !empty($meta) ? PureDocxPdfService::preparePatchedDocx($docxPath, false, $meta) : null;
+                $sourceForLo = ($patchedTemp && file_exists($patchedTemp)) ? $patchedTemp : $docxPath;
+
                 $tempOutDir = sys_get_temp_dir() . '/docx_pdf_' . time() . '_' . Str::random(6);
                 @mkdir($tempOutDir, 0777, true);
 
@@ -73,13 +77,17 @@ class DocxConverterService
                     '%s --headless --convert-to pdf:writer_pdf_Export --outdir %s %s 2>&1',
                     escapeshellcmd($usableBinary),
                     escapeshellarg($tempOutDir),
-                    escapeshellarg($docxPath)
+                    escapeshellarg($sourceForLo)
                 );
 
                 @exec($cmd, $output, $code);
 
-                $baseName = pathinfo($docxPath, PATHINFO_FILENAME);
+                $baseName = pathinfo($sourceForLo, PATHINFO_FILENAME);
                 $generated = $tempOutDir . '/' . $baseName . '.pdf';
+
+                if ($patchedTemp && file_exists($patchedTemp)) {
+                    @unlink($patchedTemp);
+                }
 
                 if (file_exists($generated) && filesize($generated) > 1000) {
                     @copy($generated, $cachedPdf);
