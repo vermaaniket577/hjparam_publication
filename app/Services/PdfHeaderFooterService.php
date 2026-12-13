@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v10';
+    protected const STAMPER_VERSION = 'stamp_v11';
 
     /**
      * Normalize any bi-monthly, quarterly, or abbreviated month string
@@ -240,7 +240,7 @@ class PdfHeaderFooterService
 
             $shiftY = 0.0;
             $bodyTopY = $analysis['bodyTopY'] ?? null;
-            if ($bodyTopY !== null && $bodyTopY < ($y1 - 72.0)) {
+            if (!empty($analysis['hasSafetyTop']) && $bodyTopY !== null && $bodyTopY < ($y1 - 72.0)) {
                 $shiftY = min(80.0, ($y1 - 69.5) - $bodyTopY);
                 if ($shiftY < 2.0) {
                     $shiftY = 0.0;
@@ -267,6 +267,13 @@ class PdfHeaderFooterService
                 if ($bodyTopY !== null) {
                     $shiftedBodyTop = $bodyTopY + $shiftY;
                     $effHeaderMaskBot = max($effHeaderMaskBot, $shiftedBodyTop + 1.5);
+                }
+            } elseif (empty($analysis['hasSafetyTop'])) {
+                // On Page 2+ body pages, never let the white-out header mask clip top ascenders of Line 1
+                $p2Top = $analysis['page2BodyTop'] ?? null;
+                if ($p2Top !== null && $p2Top > ($y1 - 67.0)) {
+                    $safeLimit = min($y1 - 57.5, $p2Top + 2.0);
+                    $effHeaderMaskBot = ($effHeaderMaskBot !== null) ? max($effHeaderMaskBot, $safeLimit) : $safeLimit;
                 }
             }
             $effFooterMaskTop = $analysis['footerMaskTop'];
@@ -342,7 +349,7 @@ class PdfHeaderFooterService
         //    Keep default bottom edge tight at y1 - 65.0 (~8.25pt below blue divider rule) so body never gets clipped.
         $maskTop = $y1;
         $maskBottom = $y1 - 65.0;
-        if ($dynamicMaskBottom !== null && $dynamicMaskBottom < $maskBottom && $dynamicMaskBottom >= ($y1 - 140.0)) {
+        if ($dynamicMaskBottom !== null && $dynamicMaskBottom >= ($y1 - 140.0) && $dynamicMaskBottom <= ($y1 - 57.5)) {
             $maskBottom = $dynamicMaskBottom;
         }
         $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0, $maskBottom, $pageW, $maskTop - $maskBottom);
@@ -865,8 +872,12 @@ class PdfHeaderFooterService
 
         $maskBound = $headerBottom !== null ? min($y1 - 65.0, $headerBottom) : ($y1 - 65.0);
         $bodyTopY = ($safetyTopY !== null) ? $safetyTopY : null;
+        $page2BodyTop = null;
         if ($bodyTopY === null) {
             foreach ($visualBodyEvents as $ev) {
+                if ($ev['y'] <= ($y1 - 57.5) && $ev['y'] >= ($y1 - 150.0)) {
+                    $page2BodyTop = ($page2BodyTop === null) ? $ev['y'] : max($page2BodyTop, $ev['y']);
+                }
                 if ($ev['y'] <= ($maskBound + 1.0) && $ev['y'] >= ($y1 - 210.0)) {
                     $bodyTopY = ($bodyTopY === null) ? $ev['y'] : max($bodyTopY, $ev['y']);
                 }
@@ -877,6 +888,8 @@ class PdfHeaderFooterService
             'headerMaskBottom' => $headerBottom,
             'footerMaskTop' => $highestFooterY,
             'bodyTopY' => $bodyTopY,
+            'page2BodyTop' => $page2BodyTop,
+            'hasSafetyTop' => ($safetyTopY !== null),
             'minQDepth' => $minQDepth,
             'endQDepth' => $qDepth,
         ];
