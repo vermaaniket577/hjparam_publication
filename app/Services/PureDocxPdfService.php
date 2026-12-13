@@ -24,7 +24,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PureDocxPdfService
 {
-    protected const RENDERER_VERSION = 'pure_v8';
+    protected const RENDERER_VERSION = 'pure_v9';
 
     protected const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     protected const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -72,6 +72,9 @@ class PureDocxPdfService
     protected float $colSpace = 21.25;
     protected float $colTopY = 0.0;
     protected float $minColY = 0.0;
+    protected ?float $colBalanceBottom = null;
+    protected int $colBalancePage = 0;
+    protected float $col0BottomY = 0.0;
 
     // PDF Image XObjects: [name => ['w', 'h', 'filter', 'data', 'smask' => ...]]
     protected array $pdfImages = [];
@@ -261,14 +264,14 @@ class PureDocxPdfService
                 }
             }
 
-            foreach ($section['nodes'] as $node) {
-                if ($node->nodeType !== XML_ELEMENT_NODE) continue;
-                if ($node->localName === 'p') {
-                    $this->renderParagraphNode($node, $this->docRels);
-                } elseif ($node->localName === 'tbl') {
-                    $this->renderTableNode($node, $this->docRels);
-                }
-            }
+            $sectionNodes = $section['nodes'];
+            $nextSect = $sections[$secIdx + 1]['sectPr'] ?? null;
+            $balanceAtEnd = ($this->numCols >= 2) && (
+                ($nextSect !== null && (int) ($nextSect['cols'] ?? 1) === 1 && ($nextSect['type'] ?? 'nextPage') === 'continuous')
+                || $nextSect === null
+            );
+
+            $this->renderSectionNodes($sectionNodes, $balanceAtEnd);
         }
 
         $this->closeZip();
@@ -309,6 +312,7 @@ class PureDocxPdfService
         $this->currentY = $this->pageH - $this->mTop;
         $this->colTopY = $this->currentY;
         $this->minColY = $this->currentY;
+        $this->col0BottomY = $this->currentY;
 
         // Draw watermark first (behind content)
         if ($this->watermarkText !== '') {
@@ -317,6 +321,265 @@ class PureDocxPdfService
 
         // Always render the standardized Image 1 journal header (never legacy DOCX running headers)
         $this->drawDefaultImage1Header();
+    }
+
+    /**
+     * Effective vertical bottom floor for the active column (respects 2-column balancing).
+     */
+    protected function activeColumnBottom(): float
+    {
+        if ($this->colBalanceBottom !== null && $this->pageCount === $this->colBalancePage && $this->currentCol === 0) {
+            return max($this->mBottom, $this->colBalanceBottom);
+        }
+        return $this->mBottom;
+    }
+
+    /**
+     * Capture full layout state for atomic 2-column balancing rollbacks.
+     */
+    protected function captureLayoutSnapshot(): array
+    {
+        return [
+            'pageCount' => $this->pageCount,
+            'pages' => $this->pages,
+            'currentCol' => $this->currentCol,
+            'currentY' => $this->currentY,
+            'colTopY' => $this->colTopY,
+            'minColY' => $this->minColY,
+            'col0BottomY' => $this->col0BottomY,
+            'listCounters' => $this->listCounters,
+        ];
+    }
+
+    protected function restoreLayoutSnapshot(array $snap): void
+    {
+        $this->pageCount = $snap['pageCount'];
+        $this->pages = $snap['pages'];
+        $this->currentCol = $snap['currentCol'];
+        $this->currentY = $snap['currentY'];
+        $this->colTopY = $snap['colTopY'];
+        $this->minColY = $snap['minColY'];
+        $this->col0BottomY = $snap['col0BottomY'];
+        $this->listCounters = $snap['listCounters'];
+    }
+
+    protected function measureNodeImageMaxPt(\DOMElement $node): float
+    {
+        $maxW = 0.0;
+        $xpath = new \DOMXPath($node->ownerDocument);
+        $xpath->registerNamespace('wp', self::WP_NS);
+        foreach ($xpath->query('.//wp:extent', $node) as $ext) {
+            if ($ext instanceof \DOMElement) {
+                $cx = (int) $ext->getAttribute('cx');
+                if ($cx > 0) {
+                    $maxW = max($maxW, $cx / 12700.0);
+                }
+            }
+        }
+        return $maxW;
+    }
+
+    protected function isFullWidthTriggerNode(\DOMElement $node): bool
+    {
+        if ($this->numCols < 2) {
+            return false;
+        }
+        $colW = $this->activeColumnWidth();
+        if ($node->localName === 'tbl') {
+            return $this->measureDeclaredTableWidth($node) > ($colW * 1.15);
+        }
+        if ($node->localName === 'p') {
+            return $this->measureNodeImageMaxPt($node) > ($colW * 1.15);
+        }
+        return false;
+    }
+
+    protected function isCaptionParagraph(\DOMElement $node): bool
+    {
+        if ($node->localName !== 'p') {
+            return false;
+        }
+        $txt = trim($node->textContent);
+        return $txt !== '' && strlen($txt) < 260 && (bool) preg_match('/^(?:Table|Figure|Fig\.?)\s+\d+\b/i', $txt);
+    }
+
+    protected function renderSingleNode(\DOMElement $node): void
+    {
+        if ($node->localName === 'p') {
+            $this->renderParagraphNode($node, $this->docRels);
+        } elseif ($node->localName === 'tbl') {
+            $this->renderTableNode($node, $this->docRels);
+        }
+    }
+
+    /**
+     * Render a section's nodes; in 2-column mode, balance adjacent left/right columns
+     * before any full-width table/figure or continuous 1-column transition so no blank column appears.
+     */
+    protected function renderSectionNodes(array $nodes, bool $balanceAtSectionEnd): void
+    {
+        $filtered = [];
+        foreach ($nodes as $n) {
+            if ($n->nodeType === XML_ELEMENT_NODE && ($n->localName === 'p' || $n->localName === 'tbl')) {
+                $filtered[] = $n;
+            }
+        }
+
+        if ($this->numCols < 2) {
+            foreach ($filtered as $node) {
+                $this->renderSingleNode($node);
+            }
+            return;
+        }
+
+        $total = count($filtered);
+        $i = 0;
+        while ($i < $total) {
+            // Collect contiguous 2-column run until the next full-width trigger (or end of section)
+            $run = [];
+            $pendingFullWidth = [];
+            while ($i < $total) {
+                $cur = $filtered[$i];
+                if ($this->isFullWidthTriggerNode($cur)) {
+                    // Detach preceding Table/Figure caption so it renders cleanly at full width right above its table/figure
+                    if (!empty($run) && $this->isCaptionParagraph(end($run))) {
+                        $pendingFullWidth[] = array_pop($run);
+                    }
+                    $pendingFullWidth[] = $cur;
+                    $i++;
+                    break;
+                }
+                $run[] = $cur;
+                $i++;
+            }
+
+            $shouldBalance = !empty($run) && (!empty($pendingFullWidth) || $balanceAtSectionEnd);
+            if ($shouldBalance) {
+                $minDiff = !empty($pendingFullWidth) ? 45.0 : 120.0;
+                $this->renderBalancedTwoColRun($run, $minDiff);
+            } else {
+                foreach ($run as $rNode) {
+                    $this->renderSingleNode($rNode);
+                }
+            }
+
+            foreach ($pendingFullWidth as $fwIdx => $fwNode) {
+                if ($fwNode->localName === 'p' && !$this->isFullWidthTriggerNode($fwNode)) {
+                    // Draw detached Table/Figure caption full-width right above the wide table/figure
+                    $savedCols = $this->numCols;
+                    $this->prepareFullWidthBlock(isset($pendingFullWidth[$fwIdx + 1]) ? 86.0 : 46.0);
+                    $this->numCols = 1;
+                    $this->renderParagraphNode($fwNode, $this->docRels);
+                    $this->numCols = $savedCols;
+                    $this->currentCol = 0;
+                    $this->colTopY = $this->currentY;
+                    $this->minColY = $this->currentY;
+                } else {
+                    $this->renderSingleNode($fwNode);
+                }
+            }
+        }
+    }
+
+    /**
+     * Render a run of 2-column nodes and, if the final page of the run leaves the right column
+     * uneven/blank, symmetrically balance Left & Right columns on that final page.
+     */
+    protected function renderBalancedTwoColRun(array $run, float $minDiffThreshold = 45.0): void
+    {
+        if (empty($run)) {
+            return;
+        }
+
+        $this->col0BottomY = $this->currentY;
+        $pageStartInfo = [
+            $this->pageCount => [
+                'idx' => 0,
+                'snap' => $this->captureLayoutSnapshot(),
+                'topY' => $this->colTopY,
+            ],
+        ];
+
+        $count = count($run);
+        for ($k = 0; $k < $count; $k++) {
+            $preSnap = $this->captureLayoutSnapshot();
+            $this->renderSingleNode($run[$k]);
+            if ($this->pageCount > $preSnap['pageCount']) {
+                $pageStartInfo[$this->pageCount] = [
+                    'idx' => $k,
+                    'snap' => $preSnap,
+                    'topY' => $this->pageH - $this->mTop,
+                ];
+            }
+        }
+
+        $lastPage = $this->pageCount;
+        if (!isset($pageStartInfo[$lastPage])) {
+            return;
+        }
+
+        $lastTopY = (float) $pageStartInfo[$lastPage]['topY'];
+        $col0End = ($this->currentCol === 0) ? $this->currentY : $this->col0BottomY;
+        $usedCol0 = max(0.0, $lastTopY - $col0End);
+        $usedCol1 = ($this->currentCol === 1) ? max(0.0, $lastTopY - $this->currentY) : 0.0;
+
+        if (($usedCol0 - $usedCol1) <= $minDiffThreshold) {
+            return;
+        }
+
+        // Preserve un-balanced layout as safe fallback in case balancing causes a page overflow
+        $fallbackEndSnap = $this->captureLayoutSnapshot();
+        $totalUsed = $usedCol0 + $usedCol1;
+        $targetH = ($totalUsed * 0.50) + 12.0;
+
+        $startIdx = $pageStartInfo[$lastPage]['idx'];
+        $startSnap = $pageStartInfo[$lastPage]['snap'];
+        $bestSnap = null;
+        $bestDiff = $usedCol0 - $usedCol1;
+
+        for ($attempt = 0; $attempt < 4; $attempt++) {
+            $this->restoreLayoutSnapshot($startSnap);
+            $this->colBalancePage = $lastPage;
+            $this->colBalanceBottom = max($this->mBottom, $lastTopY - $targetH);
+
+            for ($k = $startIdx; $k < $count; $k++) {
+                $this->renderSingleNode($run[$k]);
+            }
+
+            $this->colBalanceBottom = null;
+            $this->colBalancePage = 0;
+
+            if ($this->pageCount > $lastPage) {
+                $targetH += 36.0;
+                continue;
+            }
+
+            $newCol0End = ($this->currentCol === 0) ? $this->currentY : $this->col0BottomY;
+            $newUsed0 = max(0.0, $lastTopY - $newCol0End);
+            $newUsed1 = ($this->currentCol === 1) ? max(0.0, $lastTopY - $this->currentY) : 0.0;
+            $diff = abs($newUsed0 - $newUsed1);
+
+            if ($diff < $bestDiff) {
+                $bestDiff = $diff;
+                $bestSnap = $this->captureLayoutSnapshot();
+            }
+
+            if ($diff <= 34.0) {
+                break;
+            }
+
+            if ($newUsed1 > $newUsed0) {
+                $targetH += ($newUsed1 - $newUsed0) * 0.50 + 6.0;
+            } else {
+                $targetH = max(24.0, $targetH - ($newUsed0 - $newUsed1) * 0.45);
+            }
+        }
+
+        if ($bestSnap !== null) {
+            $this->restoreLayoutSnapshot($bestSnap);
+        } elseif ($this->pageCount > $lastPage) {
+            $this->restoreLayoutSnapshot($fallbackEndSnap);
+        }
     }
 
     /**
@@ -345,6 +608,7 @@ class PureDocxPdfService
 
         $this->colTopY = $this->currentY;
         $this->minColY = $this->currentY;
+        $this->col0BottomY = $this->currentY;
     }
 
     /**
@@ -355,11 +619,12 @@ class PureDocxPdfService
     {
         $this->recordMinY();
 
-        if (($this->currentY - $neededHeight) >= $this->mBottom) {
+        if (($this->currentY - $neededHeight) >= $this->activeColumnBottom()) {
             return;
         }
 
         if ($this->numCols >= 2 && $this->currentCol === 0) {
+            $this->col0BottomY = $this->currentY;
             $this->currentCol = 1;
             $this->currentY = $this->colTopY;
             if (($this->currentY - $neededHeight) < $this->mBottom) {
@@ -1059,9 +1324,10 @@ class PureDocxPdfService
         $spaceBefore = $model['spaceBefore'];
         $spaceAfter = $model['spaceAfter'];
 
-        // Avoid orphan heading at bottom of column
+        // Avoid orphan heading or Table/Figure caption at bottom of column
         if (!empty($model['isHeading'])) {
-            $this->ensureSpace($spaceBefore + $model['contentHeight'] + 32.0);
+            $keepPad = !empty($model['isCaption']) ? 58.0 : 32.0;
+            $this->ensureSpace($spaceBefore + $model['contentHeight'] + $keepPad);
         } elseif (count($model['lines']) <= 2) {
             $this->ensureSpace($model['totalHeight']);
         }
@@ -1180,7 +1446,10 @@ class PureDocxPdfService
             $contentH = 2.0;
         }
 
+        $rawPlain = trim($p->textContent);
+        $isCaption = $rawPlain !== '' && strlen($rawPlain) < 260 && (bool) preg_match('/^(?:Table|Figure|Fig\.?)\s+\d+\b/i', $rawPlain);
         $isHeading = !empty($pPr['keepNext'])
+            || $isCaption
             || ($styleId && stripos($styleId, 'Heading') !== false)
             || ($styleId && stripos($styleId, 'Title') !== false);
 
@@ -1199,6 +1468,7 @@ class PureDocxPdfService
             'listFont' => $this->pickPdfFont($inheritedRPr),
             'listSize' => (float) ($inheritedRPr['size'] ?? 8.5),
             'isHeading' => $isHeading,
+            'isCaption' => $isCaption,
             'maxImageNaturalW' => $maxImageNaturalW,
             'contentHeight' => $contentH,
             'totalHeight' => $spaceBefore + $contentH + $spaceAfter,
@@ -1649,12 +1919,13 @@ class PureDocxPdfService
         $headerRow = !empty($model['rows'][0]['isHeader']) ? $model['rows'][0] : null;
 
         // If entire table fits in a fresh column/page and doesn't fit here, move together cleanly when small
-        if ($model['totalHeight'] <= ($this->pageH - $this->mTop - $this->mBottom) * 0.45 && ($this->currentY - $model['totalHeight']) < $this->mBottom) {
+        $colBottom = $this->activeColumnBottom();
+        if ($model['totalHeight'] <= ($this->pageH - $this->mTop - $colBottom) * 0.45 && ($this->currentY - $model['totalHeight']) < $colBottom) {
             $this->ensureSpace($model['totalHeight']);
         }
 
         foreach ($model['rows'] as $rIdx => $row) {
-            if (($this->currentY - $row['height']) < $this->mBottom) {
+            if (($this->currentY - $row['height']) < $this->activeColumnBottom()) {
                 $this->ensureSpace($row['height']);
                 if ($headerRow && $rIdx > 0) {
                     $x = $this->activeColumnLeftX() + $model['tableX'];
