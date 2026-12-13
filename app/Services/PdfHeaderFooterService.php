@@ -15,7 +15,55 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v4';
+    protected const STAMPER_VERSION = 'stamp_v5';
+
+    /**
+     * Normalize any bi-monthly, quarterly, or abbreviated month string
+     * (e.g. "Oct–Nov", "Sep - Oct", "Nov-Dec", "Jan - Mar (Q1)", "Feb")
+     * to a single full English month name (e.g. "October", "September", "November").
+     */
+    public static function normalizeSingleMonth(string $month): string
+    {
+        $clean = trim($month);
+        if ($clean === '' || strcasecmp($clean, 'Regular') === 0) {
+            return $clean;
+        }
+
+        // Remove parenthetical tags like (Q1), (Q2), etc.
+        $clean = trim(preg_replace('/\([^)]*\)/', '', $clean));
+
+        // Take only the first month token if separated by -, –, —, /, &, or "to"
+        $parts = preg_split('/\s*(?:[\x{2013}\x{2014}\-\/&]|\bto\b)\s*/iu', $clean);
+        $first = trim($parts[0] ?? $clean);
+
+        $map = [
+            'jan' => 'January', 'january' => 'January',
+            'feb' => 'February', 'february' => 'February',
+            'mar' => 'March', 'march' => 'March',
+            'apr' => 'April', 'april' => 'April',
+            'may' => 'May',
+            'jun' => 'June', 'june' => 'June',
+            'jul' => 'July', 'july' => 'July',
+            'aug' => 'August', 'august' => 'August',
+            'sep' => 'September', 'sept' => 'September', 'september' => 'September',
+            'oct' => 'October', 'october' => 'October',
+            'nov' => 'November', 'november' => 'November',
+            'dec' => 'December', 'december' => 'December',
+        ];
+
+        $key = strtolower(rtrim($first, '.'));
+        if (isset($map[$key])) {
+            return $map[$key];
+        }
+
+        // Fallback: match leading 3-letter month prefix
+        $prefix = substr($key, 0, 3);
+        if (isset($map[$prefix])) {
+            return $map[$prefix];
+        }
+
+        return $first !== '' ? $first : $clean;
+    }
 
     protected string $pdf = '';
     protected array $xref = [];
@@ -256,7 +304,7 @@ class PdfHeaderFooterService
         $journalTitle = $meta['journal_title'] ?? 'HJPARAM International Journal';
         $vol = $meta['volume'] ?? '1';
         $iss = $meta['issue'] ?? '1';
-        $month = trim((string) ($meta['month'] ?? date('F')));
+        $month = self::normalizeSingleMonth((string) ($meta['month'] ?? date('F')));
         $year = $meta['year'] ?? date('Y');
         $pagesRange = trim((string) ($meta['pages'] ?? '01–08'));
         $monthYear = trim(($month !== '' && strcasecmp($month, 'Regular') !== 0 ? ($month . ' ') : '') . $year);

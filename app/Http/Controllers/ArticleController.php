@@ -72,7 +72,8 @@ class ArticleController extends Controller
             'Expires' => '0',
         ];
 
-        $issueMonth = $volume && $volume->month ? $volume->month : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('F') : date('F'));
+        $rawIssueMonth = $volume && $volume->month ? $volume->month : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('F') : date('F'));
+        $issueMonth = PdfHeaderFooterService::normalizeSingleMonth((string) $rawIssueMonth);
         $issueYear = $volume && $volume->year ? $volume->year : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('Y') : date('Y'));
         $pagesRange = $article->formatted_pages;
         $receivedDate = $article->submitted_at

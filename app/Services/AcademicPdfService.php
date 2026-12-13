@@ -161,7 +161,7 @@ class AcademicPdfService
         $journalTitle = $data['journal_title'] ?? 'HJPARAM International Journal';
         $volNum = $data['volume'] ?? '1';
         $issueNum = $data['issue'] ?? '1';
-        $issueMonth = trim((string) ($data['month'] ?? date('F')));
+        $issueMonth = PdfHeaderFooterService::normalizeSingleMonth((string) ($data['month'] ?? date('F')));
         $issueYear = $data['year'] ?? date('Y');
         $pages = trim((string) ($data['pages'] ?? '01–08'));
         $monthYear = trim(($issueMonth !== '' && strcasecmp($issueMonth, 'Regular') !== 0 ? ($issueMonth . ' ') : '') . $issueYear);

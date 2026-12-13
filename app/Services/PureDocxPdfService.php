@@ -24,7 +24,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PureDocxPdfService
 {
-    protected const RENDERER_VERSION = 'pure_v6';
+    protected const RENDERER_VERSION = 'pure_v7';
 
     protected const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     protected const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -559,7 +559,7 @@ class PureDocxPdfService
         if (!empty($this->meta['volume']) && !empty($this->meta['issue'])) {
             $vol = $this->meta['volume'];
             $iss = $this->meta['issue'];
-            $month = trim((string) ($this->meta['month'] ?? date('F')));
+            $month = PdfHeaderFooterService::normalizeSingleMonth((string) ($this->meta['month'] ?? date('F')));
             $year = $this->meta['year'] ?? date('Y');
             $pages = trim((string) ($this->meta['pages'] ?? '01–08'));
             $monthYear = trim(($month !== '' && strcasecmp($month, 'Regular') !== 0 ? ($month . ' ') : '') . $year);
@@ -681,7 +681,7 @@ class PureDocxPdfService
         $journalTitle = $this->meta['journal_title'] ?? 'HJPARAM International Journal';
         $vol = $this->meta['volume'] ?? '1';
         $iss = $this->meta['issue'] ?? '1';
-        $month = trim((string) ($this->meta['month'] ?? date('F')));
+        $month = PdfHeaderFooterService::normalizeSingleMonth((string) ($this->meta['month'] ?? date('F')));
         $year = $this->meta['year'] ?? date('Y');
         $pages = trim((string) ($this->meta['pages'] ?? '01–08'));
         $monthYear = trim(($month !== '' && strcasecmp($month, 'Regular') !== 0 ? ($month . ' ') : '') . $year);
