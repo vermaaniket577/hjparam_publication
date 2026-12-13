@@ -22,12 +22,6 @@
     <style>
         @page {
             margin: 20mm 18mm 20mm 18mm;
-            @top-center {
-                content: "{{ $journalTitle }} | Vol. {{ $volNum }}, Issue No. {{ $issNum }} ({{ $issueMonth }} {{ $issueYear }})";
-                font-size: 8pt;
-                font-family: 'Helvetica', 'Arial', sans-serif;
-                color: #64748b;
-            }
             @bottom-center {
                 content: "Page " counter(page) " of " counter(pages);
                 font-size: 8pt;
@@ -174,7 +168,9 @@
         <table style="width: 100%; border-collapse: collapse;">
             <tr>
                 <td style="vertical-align: middle; width: 42px; padding-right: 10px;">
-                    @if(file_exists(public_path('images/logo.png')))
+                    @if(file_exists(public_path('images/logo-hd.png')))
+                        <img src="{{ asset('images/logo-hd.png') }}" alt="HJPARAM" style="height: 36px; width: auto;">
+                    @elseif(file_exists(public_path('images/logo.png')))
                         <img src="{{ asset('images/logo.png') }}" alt="HJPARAM" style="height: 36px; width: auto;">
                     @endif
                 </td>

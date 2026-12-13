@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v6';
+    protected const STAMPER_VERSION = 'stamp_v7';
 
     /**
      * Normalize any bi-monthly, quarterly, or abbreviated month string
@@ -70,6 +70,7 @@ class PdfHeaderFooterService
     protected array $objStmCache = [];
     protected array $trailer = [];
     protected bool $usesXrefStream = false;
+    protected bool $usedFallbackScan = false;
     protected int $lastXrefOffset = 0;
 
     /**
@@ -139,28 +140,38 @@ class PdfHeaderFooterService
      */
     public function applyOverlay(string $pdfBytes, array $meta): ?string
     {
-        $this->pdf = $pdfBytes;
+        $pdfStart = strpos(substr($pdfBytes, 0, 1024), '%PDF-');
+        $this->pdf = ($pdfStart !== false && $pdfStart > 0) ? substr($pdfBytes, $pdfStart) : $pdfBytes;
         $this->xref = [];
         $this->objStmCache = [];
         $this->trailer = [];
         $this->usesXrefStream = false;
+        $this->usedFallbackScan = false;
+        $this->lastXrefOffset = 0;
 
         if (!$this->parseXrefChain()) {
-            return null;
+            if (!$this->scanObjectsFallback()) {
+                Log::warning('PdfHeaderFooterService: Could not parse PDF xref or recover object table.');
+                return null;
+            }
+            $this->usedFallbackScan = true;
         }
 
-        // Skip encrypted PDFs
+        // Skip encrypted PDFs (cannot append unencrypted streams into encrypted documents)
         if (!empty($this->trailer['Encrypt'])) {
+            Log::warning('PdfHeaderFooterService: Skipping encrypted PDF (/Encrypt present).');
             return null;
         }
 
         $rootRef = $this->trailer['Root'] ?? null;
         if (!$rootRef || !preg_match('/(\d+)\s+\d+\s+R/', $rootRef, $rm)) {
+            Log::warning('PdfHeaderFooterService: Missing /Root catalog reference.');
             return null;
         }
         $catalogId = (int) $rm[1];
         $catalogDict = $this->readObjectDict($catalogId);
         if (!$catalogDict || empty($catalogDict['Pages']) || !preg_match('/(\d+)\s+\d+\s+R/', $catalogDict['Pages'], $pm)) {
+            Log::warning('PdfHeaderFooterService: Missing /Pages tree root in Catalog.');
             return null;
         }
 
@@ -168,6 +179,7 @@ class PdfHeaderFooterService
         $pages = [];
         $this->collectPages($pagesRootId, [], $pages);
         if (empty($pages)) {
+            Log::warning('PdfHeaderFooterService: No pages found in /Pages tree.');
             return null;
         }
 
@@ -194,11 +206,7 @@ class PdfHeaderFooterService
             );
         }
 
-        // Shared q wrapper stream to isolate existing page CTM state
-        $qId = $nextId++;
-        $qBody = "q\n";
-        $newObjects[$qId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($qBody), $qBody);
-
+        $qWrapperCache = [];
         $totalPages = count($pages);
         $updatedResourcesCache = [];
 
@@ -221,18 +229,26 @@ class PdfHeaderFooterService
                 continue;
             }
 
-            // Build updated /Contents references FIRST so we can detect any deeper legacy header
-            $origContents = $page['ContentsRaw'] ?? '';
-            $contentRefs = [];
-            if (preg_match_all('/(\d+\s+\d+\s+R)/', $origContents, $cm)) {
-                $contentRefs = $cm[1];
-            }
-            if (empty($contentRefs)) {
-                continue;
-            }
+            // Expand /Contents (handling single ref, array of refs, or indirect array object)
+            $contentRefs = $this->resolveContentStreamRefs((string) ($page['ContentsRaw'] ?? ''));
 
-            $dynamicMaskBottom = $this->detectLegacyHeaderMaskBottom($contentRefs, $x0, $y0, $x1, $y1);
-            $overlayStream = "\nQ\nq\n" . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoInfo, $dynamicMaskBottom) . "\nQ\n";
+            // Analyze original streams for legacy headers/footers AND exact q/Q graphics-state balance
+            $analysis = $this->analyzePageStreams($contentRefs, $x0, $y0, $x1, $y1);
+            $openQNeeded = max(1, 1 - $analysis['minQDepth']);
+            $finalEndDepth = $openQNeeded + $analysis['endQDepth'];
+            $closeQPrefix = str_repeat("Q\n", max(1, $finalEndDepth));
+
+            if (!isset($qWrapperCache[$openQNeeded])) {
+                $qId = $nextId++;
+                $qBody = str_repeat("q\n", $openQNeeded);
+                $newObjects[$qId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($qBody), $qBody);
+                $qWrapperCache[$openQNeeded] = $qId;
+            }
+            $pageQId = $qWrapperCache[$openQNeeded];
+
+            $overlayStream = "\n" . $closeQPrefix . "q\n"
+                . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoInfo, $analysis['headerMaskBottom'], $analysis['footerMaskTop'])
+                . "\nQ\n";
             $overlayId = $nextId++;
             $compressed = function_exists('gzcompress') ? @gzcompress($overlayStream, 9) : false;
             if ($compressed !== false && strlen($compressed) < strlen($overlayStream)) {
@@ -240,7 +256,12 @@ class PdfHeaderFooterService
             } else {
                 $newObjects[$overlayId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($overlayStream), $overlayStream);
             }
-            $newContentsVal = '[' . "{$qId} 0 R " . implode(' ', $contentRefs) . " {$overlayId} 0 R" . ']';
+
+            if (!empty($contentRefs)) {
+                $newContentsVal = '[' . "{$pageQId} 0 R " . implode(' ', $contentRefs) . " {$overlayId} 0 R" . ']';
+            } else {
+                $newContentsVal = "[{$overlayId} 0 R]";
+            }
 
             // Update /Resources (either inline or indirect reference)
             $resRaw = $page['ResourcesRaw'] ?? '<< >>';
@@ -268,8 +289,9 @@ class PdfHeaderFooterService
             $newObjects[$page['id']] = $newPageBody;
         }
 
-        if (count($newObjects) <= ($logoId ? 4 : 3)) {
-            return null; // Nothing updated
+        if (empty($updatedResourcesCache) && count($newObjects) <= ($logoId ? 4 : 3)) {
+            Log::warning('PdfHeaderFooterService: No updatable pages modified.');
+            return null;
         }
 
         return $this->appendIncrementalUpdate($newObjects, $nextId);
@@ -279,7 +301,7 @@ class PdfHeaderFooterService
     // OVERLAY DRAWING (IMAGE 1 HEADER & IMAGE 2 FOOTER)
     // =========================================================================
 
-    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, ?array $logoInfo, ?float $dynamicMaskBottom = null): string
+    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, ?array $logoInfo, ?float $dynamicMaskBottom = null, ?float $dynamicFooterMaskTop = null): string
     {
         $out = '';
         $pageW = $x1 - $x0;
@@ -385,6 +407,9 @@ class PdfHeaderFooterService
 
         // 2. White-out full-width footer band (covers legacy Word/LibreOffice teal line + "HJPARAM Publication" text)
         $fMaskTop = $y0 + 46.0;
+        if ($dynamicFooterMaskTop !== null && $dynamicFooterMaskTop > $fMaskTop && $dynamicFooterMaskTop <= ($y0 + 70.0)) {
+            $fMaskTop = $dynamicFooterMaskTop;
+        }
         $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0, $y0, $pageW, $fMaskTop - $y0);
 
         $fy = $y0 + 22.0;
@@ -418,20 +443,80 @@ class PdfHeaderFooterService
     }
 
     /**
-     * Scan a page's existing content streams to detect whether a legacy header
-     * (e.g. "HJPARAM Publication", old DOI/Vol line, or blue divider rule from a
-     * Word/LibreOffice PDF with a larger top margin) extends below y1 - 69.5.
-     * Never erases the "RESEARCH ARTICLE" badge / dates bar.
+     * Expand /Contents value into an ordered list of stream object references ("N G R"),
+     * flattening any indirect array objects (per ISO 32000-1 §7.7.3.3).
      */
-    protected function detectLegacyHeaderMaskBottom(array $contentRefs, float $x0, float $y0, float $x1, float $y1): ?float
+    protected function resolveContentStreamRefs(string $rawContents, int $depth = 0): array
+    {
+        if ($depth > 4 || trim($rawContents) === '') {
+            return [];
+        }
+
+        $refs = [];
+        if (preg_match_all('/(\d+)\s+(\d+)\s+R/', $rawContents, $cm, PREG_SET_ORDER)) {
+            foreach ($cm as $m) {
+                $id = (int) $m[1];
+                $gen = (int) $m[2];
+                $body = $this->readRawObjectBody($id);
+                if ($body !== null && str_starts_with(ltrim($body), '[')) {
+                    foreach ($this->resolveContentStreamRefs($body, $depth + 1) as $subRef) {
+                        $refs[] = $subRef;
+                    }
+                } else {
+                    $refs[] = "{$id} {$gen} R";
+                }
+            }
+        }
+        return $refs;
+    }
+
+    /**
+     * Inflate a FlateDecode PDF stream safely (handling zlib wrapper, raw deflate, or trailing bytes).
+     */
+    protected function inflatePdfStream(string $rawStream): string|false
+    {
+        if (function_exists('gzuncompress')) {
+            $dec = @gzuncompress($rawStream);
+            if ($dec !== false) {
+                return $dec;
+            }
+        }
+        if (function_exists('gzinflate')) {
+            $dec = @gzinflate($rawStream);
+            if ($dec !== false) {
+                return $dec;
+            }
+            if (strlen($rawStream) > 2) {
+                $dec = @gzinflate(substr($rawStream, 2));
+                if ($dec !== false) {
+                    return $dec;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Analyze a page's content streams in a single pass to compute:
+     *  - headerMaskBottom: deeper mask bound if a legacy Word/LibreOffice header extends below y1 - 69.5
+     *  - footerMaskTop: deeper mask bound if a legacy Word/LibreOffice footer sits higher than y0 + 46
+     *  - minQDepth / endQDepth: exact q/Q graphics-state nesting balance so our overlay always renders in identity user space.
+     */
+    protected function analyzePageStreams(array $contentRefs, float $x0, float $y0, float $x1, float $y1): array
     {
         $pageW = $x1 - $x0;
-        $zoneTop = $y1 - 62.0;
-        $zoneBot = $y1 - 138.0;
+        $hZoneTop = $y1 - 62.0;
+        $hZoneBot = $y1 - 138.0;
+        $fZoneTop = $y0 + 70.0;
+        $fZoneBot = $y0 + 30.0;
 
         $lowestLegacyRuleY = null;
         $lowestLegacyTextY = null;
         $safetyTopY = null;
+        $highestFooterY = null;
+
+        $qDepth = 0;
+        $minQDepth = 0;
 
         foreach ($contentRefs as $ref) {
             if (!preg_match('/^(\d+)\s+/', trim($ref), $rm)) {
@@ -446,30 +531,46 @@ class PdfHeaderFooterService
             if (!$parsed) {
                 continue;
             }
-            $raw = $parsed['stream'];
-            $filter = $parsed['dict']['Filter'] ?? '';
-            if (stripos($filter, 'FlateDecode') !== false && function_exists('gzuncompress')) {
-                $dec = @gzuncompress($raw);
-                if ($dec !== false) {
-                    $raw = $dec;
-                } elseif (function_exists('gzinflate')) {
-                    $dec = @gzinflate($raw);
-                    if ($dec !== false) {
-                        $raw = $dec;
-                    }
+            [$dict, $raw] = $parsed;
+            $filter = $dict['Filter'] ?? '';
+            if (stripos($filter, 'FlateDecode') !== false) {
+                $dec = $this->inflatePdfStream($raw);
+                if ($dec === false) {
+                    continue;
                 }
+                $raw = $dec;
             }
-            if ($raw === '' || strlen($raw) > 524288) {
+            if ($raw === '' || strlen($raw) > 2097152) {
                 continue;
             }
 
-            // Track simple vertical affine CTM (sy, ty) and stroke color (r, g, b)
+            // Count exact q/Q balance outside (...) strings and <...> hex strings
+            $rawNoStrings = preg_replace('/\((?:\\\\.|[^\\\\()])*\)|<[0-9A-Fa-f\s]*>/', ' ', $raw);
+            if (preg_match_all('/(?<![\w\/])([qQ])(?![\w])/', (string) $rawNoStrings, $qm)) {
+                foreach ($qm[1] as $op) {
+                    if ($op === 'q') {
+                        $qDepth++;
+                    } else {
+                        $qDepth--;
+                        if ($qDepth < $minQDepth) {
+                            $minQDepth = $qDepth;
+                        }
+                    }
+                }
+            }
+
+            // Skip expensive line-by-line visual scan if stream is huge (>512KB)
+            if (strlen($raw) > 524288) {
+                continue;
+            }
+
+            // Track vertical affine CTM (sy, ty) and stroke/fill blue/teal colors
             $stack = [];
             $sy = 1.0;
             $ty = 0.0;
             $sx = 1.0;
-            $isBlueStroke = false;
-            $isBlueFill = false;
+            $isAccentStroke = false;
+            $isAccentFill = false;
             $tmY = 0.0;
             $lastMoveX = null;
             $lastMoveY = null;
@@ -481,16 +582,24 @@ class PdfHeaderFooterService
                     continue;
                 }
 
-                // Graphics state save/restore on standalone lines
-                if ($line === 'q') {
-                    $stack[] = [$sx, $sy, $ty, $isBlueStroke, $isBlueFill];
-                    continue;
-                }
-                if ($line === 'Q') {
-                    if (!empty($stack)) {
-                        [$sx, $sy, $ty, $isBlueStroke, $isBlueFill] = array_pop($stack);
+                // Standalone or leading q / trailing Q on line
+                $trimmedNoStr = preg_replace('/\((?:\\\\.|[^\\\\()])*\)/', ' ', $line);
+                if (preg_match('/^(?:q\s*)+$/', $line)) {
+                    $countQ = substr_count($line, 'q');
+                    for ($qi = 0; $qi < $countQ; $qi++) {
+                        $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill];
                     }
                     continue;
+                }
+                if (preg_match('/^(?:Q\s*)+$/', $line)) {
+                    $countQ = substr_count($line, 'Q');
+                    for ($qi = 0; $qi < $countQ && !empty($stack); $qi++) {
+                        [$sx, $sy, $ty, $isAccentStroke, $isAccentFill] = array_pop($stack);
+                    }
+                    continue;
+                }
+                if (preg_match('/^q\b/', (string) $trimmedNoStr)) {
+                    $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill];
                 }
 
                 // CTM transform (a b c d e f cm)
@@ -505,22 +614,22 @@ class PdfHeaderFooterService
                     }
                 }
 
-                // Stroke / fill color
+                // Accent blue/teal stroke / fill color
                 if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+RG\b/', $line, $rgm)) {
                     $r = (float) $rgm[1];
                     $g = (float) $rgm[2];
                     $b = (float) $rgm[3];
-                    $isBlueStroke = ($b >= 0.35 && $b > ($r + 0.15));
+                    $isAccentStroke = ($b >= 0.35 && ($b > ($r + 0.15) || $g >= 0.45));
                 }
                 if (preg_match('/(\d*\.?\d+)\s+(\d*\.?\d+)\s+(\d*\.?\d+)\s+rg\b/', $line, $rgm)) {
                     $r = (float) $rgm[1];
                     $g = (float) $rgm[2];
                     $b = (float) $rgm[3];
-                    $isBlueFill = ($b >= 0.35 && $b > ($r + 0.15));
+                    $isAccentFill = ($b >= 0.35 && ($b > ($r + 0.15) || $g >= 0.45));
                 }
 
-                // Wide horizontal blue rule: x1 y1 m x2 y2 l S
-                if ($isBlueStroke && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm)) {
+                // Wide horizontal accent rule: x1 y1 m x2 y2 l S
+                if ($isAccentStroke && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm)) {
                     $lx1 = (float) $lm[1];
                     $ly1 = (float) $lm[2];
                     $lx2 = (float) $lm[3];
@@ -528,32 +637,44 @@ class PdfHeaderFooterService
                     $py1 = $sy * $ly1 + $ty;
                     $py2 = $sy * $ly2 + $ty;
                     $w = abs($sx * ($lx2 - $lx1));
-                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50) && $py1 <= $zoneTop && $py1 >= $zoneBot) {
-                        $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50)) {
+                        if ($py1 <= $hZoneTop && $py1 >= $hZoneBot) {
+                            $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                        } elseif ($py1 >= $fZoneBot && $py1 <= $fZoneTop) {
+                            $highestFooterY = ($highestFooterY === null) ? ($py1 + 2.0) : max($highestFooterY, $py1 + 2.0);
+                        }
                     }
                 } elseif (preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+m\s*$/', $line, $mm)) {
                     $lastMoveX = (float) $mm[1];
                     $lastMoveY = (float) $mm[2];
-                } elseif ($isBlueStroke && $lastMoveY !== null && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm2)) {
+                } elseif ($isAccentStroke && $lastMoveY !== null && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+l\b/', $line, $lm2)) {
                     $lx2 = (float) $lm2[1];
                     $ly2 = (float) $lm2[2];
                     $py1 = $sy * $lastMoveY + $ty;
                     $py2 = $sy * $ly2 + $ty;
                     $w = abs($sx * ($lx2 - $lastMoveX));
-                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50) && $py1 <= $zoneTop && $py1 >= $zoneBot) {
-                        $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                    if (abs($py1 - $py2) <= 2.5 && $w >= ($pageW * 0.50)) {
+                        if ($py1 <= $hZoneTop && $py1 >= $hZoneBot) {
+                            $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py1 : min($lowestLegacyRuleY, $py1);
+                        } elseif ($py1 >= $fZoneBot && $py1 <= $fZoneTop) {
+                            $highestFooterY = ($highestFooterY === null) ? ($py1 + 2.0) : max($highestFooterY, $py1 + 2.0);
+                        }
                     }
                     $lastMoveY = null;
                 }
 
-                // Wide thin blue rectangle rule: x y w h re f
-                if ($isBlueFill && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+re\b/', $line, $rem)) {
+                // Wide thin accent rectangle rule: x y w h re f
+                if ($isAccentFill && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+re\b/', $line, $rem)) {
                     $ry = (float) $rem[2];
                     $rw = abs($sx * (float) $rem[3]);
                     $rh = abs($sy * (float) $rem[4]);
                     $py = $sy * $ry + $ty;
-                    if ($rw >= ($pageW * 0.50) && $rh <= 5.0 && $py <= $zoneTop && $py >= $zoneBot) {
-                        $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py : min($lowestLegacyRuleY, $py);
+                    if ($rw >= ($pageW * 0.50) && $rh <= 5.0) {
+                        if ($py <= $hZoneTop && $py >= $hZoneBot) {
+                            $lowestLegacyRuleY = ($lowestLegacyRuleY === null) ? $py : min($lowestLegacyRuleY, $py);
+                        } elseif ($py >= $fZoneBot && $py <= $fZoneTop) {
+                            $highestFooterY = ($highestFooterY === null) ? ($py + $rh + 2.0) : max($highestFooterY, $py + $rh + 2.0);
+                        }
                     }
                 }
 
@@ -564,12 +685,12 @@ class PdfHeaderFooterService
                     $tmY += (float) $tdm[2];
                 }
 
-                // Check literal text strings inside the header zone
+                // Check literal text strings inside header / footer zones
                 if (strpos($line, '(') !== false && (strpos($line, 'Tj') !== false || strpos($line, 'TJ') !== false)) {
                     $pageY = $sy * $tmY + $ty;
-                    if ($pageY <= $zoneTop && $pageY >= $zoneBot) {
-                        if (preg_match_all('/\(([^()]*)\)/', $line, $sm)) {
-                            $txt = strtolower(implode('', $sm[1]));
+                    if (preg_match_all('/\(([^()]*)\)/', $line, $sm)) {
+                        $txt = strtolower(implode('', $sm[1]));
+                        if ($pageY <= $hZoneTop && $pageY >= $hZoneBot) {
                             if (strpos($txt, 'research article') !== false || strpos($txt, 'received:') !== false) {
                                 $safetyTopY = ($safetyTopY === null) ? $pageY : max($safetyTopY, $pageY);
                             } elseif (
@@ -584,28 +705,42 @@ class PdfHeaderFooterService
                             ) {
                                 $lowestLegacyTextY = ($lowestLegacyTextY === null) ? $pageY : min($lowestLegacyTextY, $pageY);
                             }
+                        } elseif ($pageY >= $fZoneBot && $pageY <= $fZoneTop) {
+                            if (
+                                strpos($txt, 'hjparam') !== false ||
+                                strpos($txt, 'cc by') !== false ||
+                                strpos($txt, 'published by') !== false ||
+                                strpos($txt, 'the author') !== false ||
+                                strpos($txt, 'hjparam.com') !== false
+                            ) {
+                                $highestFooterY = ($highestFooterY === null) ? ($pageY + 12.0) : max($highestFooterY, $pageY + 12.0);
+                            }
                         }
                     }
+                }
+
+                if (preg_match('/\bQ$/', (string) $trimmedNoStr) && !empty($stack)) {
+                    [$sx, $sy, $ty, $isAccentStroke, $isAccentFill] = array_pop($stack);
                 }
             }
         }
 
-        $bottom = null;
+        $headerBottom = null;
         if ($lowestLegacyRuleY !== null) {
-            $bottom = $lowestLegacyRuleY - 4.0;
+            $headerBottom = $lowestLegacyRuleY - 4.0;
         } elseif ($lowestLegacyTextY !== null) {
-            $bottom = $lowestLegacyTextY - 12.0;
+            $headerBottom = $lowestLegacyTextY - 12.0;
+        }
+        if ($headerBottom !== null && $safetyTopY !== null) {
+            $headerBottom = max($headerBottom, $safetyTopY + 8.0);
         }
 
-        if ($bottom === null) {
-            return null;
-        }
-
-        if ($safetyTopY !== null) {
-            $bottom = max($bottom, $safetyTopY + 8.0);
-        }
-
-        return $bottom;
+        return [
+            'headerMaskBottom' => $headerBottom,
+            'footerMaskTop' => $highestFooterY,
+            'minQDepth' => $minQDepth,
+            'endQDepth' => $qDepth,
+        ];
     }
 
     protected function resolveDisplayPages(int $pageNum, int $totalPages, string $pagesRange): array
@@ -628,24 +763,29 @@ class PdfHeaderFooterService
 
     protected function parseXrefChain(): bool
     {
-        $tail = substr($this->pdf, -2048);
+        $tail = strlen($this->pdf) > 65536 ? substr($this->pdf, -65536) : $this->pdf;
         if (!preg_match_all('/startxref\s+(\d+)/', $tail, $m) || empty($m[1])) {
             return false;
         }
         $offset = (int) end($m[1]);
-        $this->lastXrefOffset = $offset;
+        $this->lastXrefOffset = 0;
 
         $visited = [];
         $isPrimary = true;
 
         while ($offset > 0 && !isset($visited[$offset])) {
             $visited[$offset] = true;
-            $slice = substr($this->pdf, $offset, 64);
-            if ($slice === false || $slice === '') {
+            $resolved = $this->resolveXrefOffset($offset);
+            if ($resolved === null) {
                 return false;
             }
+            $offset = $resolved;
+            if ($isPrimary) {
+                $this->lastXrefOffset = $offset;
+            }
 
-            if (preg_match('/^\s*xref\b/', $slice)) {
+            $slice = substr($this->pdf, $offset, 64);
+            if (preg_match('/^\s*xref\b/', (string) $slice)) {
                 $prev = $this->parseClassicXrefAt($offset, $isPrimary);
             } else {
                 if ($isPrimary) {
@@ -664,15 +804,106 @@ class PdfHeaderFooterService
         return !empty($this->xref) && !empty($this->trailer['Root']);
     }
 
-    protected function parseClassicXrefAt(int $offset, bool $isPrimary): int|false
+    /**
+     * Tolerate minor byte shifts around xref / obj offsets in generator-repaired PDFs.
+     */
+    protected function resolveXrefOffset(int $offset): ?int
     {
-        $chunk = substr($this->pdf, $offset);
-        if (!preg_match('/^\s*xref\s+([\s\S]*?)trailer\s*(<<[\s\S]*?>>)/', $chunk, $m)) {
+        $len = strlen($this->pdf);
+        if ($offset < 0 || $offset >= $len) {
+            return null;
+        }
+        $slice = substr($this->pdf, $offset, 64);
+        if (preg_match('/^\s*(?:xref\b|\d+\s+\d+\s+obj\b)/', (string) $slice)) {
+            return $offset;
+        }
+        $searchStart = max(0, $offset - 16);
+        $window = substr($this->pdf, $searchStart, 128);
+        if (preg_match('/(?:^|[\r\n])\s*(?:xref\b|\d+\s+\d+\s+obj\b)/', (string) $window, $m, PREG_OFFSET_CAPTURE)) {
+            $rel = $m[0][1];
+            $matched = $m[0][0];
+            $trimSkip = strlen($matched) - strlen(ltrim($matched));
+            return $searchStart + $rel + $trimSkip;
+        }
+        return null;
+    }
+
+    /**
+     * Whole-file fallback object scanner when a PDF's xref/startxref table is malformed or truncated.
+     */
+    protected function scanObjectsFallback(): bool
+    {
+        $this->xref = [];
+        $this->trailer = [];
+        $this->usesXrefStream = false;
+
+        if (!preg_match_all('/(?:^|[\r\n])\s*(\d+)\s+\d+\s+obj\b/m', $this->pdf, $matches, PREG_OFFSET_CAPTURE)) {
             return false;
         }
 
-        $tableBody = trim($m[1]);
-        $trailerStr = $m[2];
+        $maxId = 0;
+        foreach ($matches[1] as $idx => $idCap) {
+            $objId = (int) $idCap[0];
+            $objOff = $matches[0][$idx][1];
+            // Advance past leading \r/\n to actual digits
+            while ($objOff < strlen($this->pdf) && ($this->pdf[$objOff] === "\r" || $this->pdf[$objOff] === "\n")) {
+                $objOff++;
+            }
+            $this->xref[$objId] = ['type' => 1, 'offset' => $objOff];
+            if ($objId > $maxId) {
+                $maxId = $objId;
+            }
+        }
+
+        // Also unpack any /ObjStm streams discovered in the scan
+        $stmIds = [];
+        foreach ($this->xref as $id => $entry) {
+            $body = $this->readRawObjectBody($id);
+            if ($body && preg_match('/\/Type\s*\/ObjStm\b/', $body)) {
+                $stmIds[] = $id;
+            } elseif ($body && preg_match('/\/Type\s*\/Catalog\b/', $body) && empty($this->trailer['Root'])) {
+                $this->trailer['Root'] = "{$id} 0 R";
+            }
+        }
+        foreach ($stmIds as $stmId) {
+            $idxCounter = 0;
+            foreach ($this->decodeObjStm($stmId) as $subId => $subBody) {
+                if (!isset($this->xref[$subId])) {
+                    $this->xref[$subId] = ['type' => 2, 'stmId' => $stmId, 'index' => $idxCounter];
+                }
+                if (preg_match('/\/Type\s*\/Catalog\b/', $subBody) && empty($this->trailer['Root'])) {
+                    $this->trailer['Root'] = "{$subId} 0 R";
+                }
+                $idxCounter++;
+            }
+        }
+
+        if (empty($this->trailer['Root'])) {
+            $tail = strlen($this->pdf) > 65536 ? substr($this->pdf, -65536) : $this->pdf;
+            if (preg_match('/\/Root\s+(\d+\s+\d+\s+R)/', $tail, $rm)) {
+                $this->trailer['Root'] = $rm[1];
+            }
+        }
+
+        return !empty($this->xref) && !empty($this->trailer['Root']);
+    }
+
+    protected function parseClassicXrefAt(int $offset, bool $isPrimary): int|false
+    {
+        $chunk = substr($this->pdf, $offset);
+        if (!preg_match('/^\s*xref\b([\s\S]*?)\btrailer\b/i', $chunk, $m, PREG_OFFSET_CAPTURE)) {
+            return false;
+        }
+
+        $tableBody = trim($m[1][0]);
+        $trailerOffsetInChunk = $m[0][1] + strlen($m[0][0]);
+        $restAfterTrailer = substr($chunk, $trailerOffsetInChunk);
+        $dictPos = strpos($restAfterTrailer, '<<');
+        if ($dictPos === false) {
+            return false;
+        }
+        $tIdx = $dictPos;
+        $trailerStr = $this->readPdfValue($restAfterTrailer, $tIdx, strlen($restAfterTrailer));
         $trailerDict = $this->parseFlatDict($trailerStr);
         if ($isPrimary) {
             $this->trailer = $trailerDict;
@@ -680,7 +911,7 @@ class PdfHeaderFooterService
             $this->trailer += $trailerDict;
         }
 
-        $lines = preg_split('/\r?\n/', $tableBody);
+        $lines = preg_split('/\r\n|\r|\n/', $tableBody);
         $i = 0;
         $totalLines = count($lines);
         while ($i < $totalLines) {
@@ -692,7 +923,7 @@ class PdfHeaderFooterService
                 $count = (int) $hm[2];
                 for ($k = 0; $k < $count && $i < $totalLines; $k++, $i++) {
                     $entryLine = trim($lines[$i]);
-                    if (preg_match('/^(\d{10})\s+(\d{5})\s+([nf])/', $entryLine, $em)) {
+                    if (preg_match('/^(\d+)\s+(\d+)\s+([nf])/', $entryLine, $em)) {
                         $objId = $startId + $k;
                         if (!isset($this->xref[$objId]) && $em[3] === 'n') {
                             $this->xref[$objId] = ['type' => 1, 'offset' => (int) $em[1]];
@@ -702,12 +933,20 @@ class PdfHeaderFooterService
             }
         }
 
+        // Hybrid-reference PDF (ISO 32000-1 §7.5.8.4): classic xref trailer referencing compressed /XRefStm
+        if (!empty($trailerDict['XRefStm']) && is_numeric($trailerDict['XRefStm'])) {
+            $stmOff = $this->resolveXrefOffset((int) $trailerDict['XRefStm']);
+            if ($stmOff !== null) {
+                $this->parseXrefStreamAt($stmOff, false);
+            }
+        }
+
         return isset($trailerDict['Prev']) ? (int) $trailerDict['Prev'] : 0;
     }
 
     protected function parseXrefStreamAt(int $offset, bool $isPrimary): int|false
     {
-        $chunk = substr($this->pdf, $offset, 512000);
+        $chunk = substr($this->pdf, $offset, 1048576);
         if (!preg_match('/^\s*\d+\s+\d+\s+obj\b([\s\S]*?)endobj/', $chunk, $m)) {
             return false;
         }
@@ -726,7 +965,7 @@ class PdfHeaderFooterService
 
         $stream = $rawStream;
         if (isset($dict['Filter']) && str_contains($dict['Filter'], 'FlateDecode')) {
-            $decoded = @gzuncompress($rawStream);
+            $decoded = $this->inflatePdfStream($rawStream);
             if ($decoded === false) {
                 return false;
             }
@@ -745,15 +984,17 @@ class PdfHeaderFooterService
             return false;
         }
 
-        // Handle PNG Predictor if present in /DecodeParms
+        // Handle PNG / TIFF Predictor if present in /DecodeParms
         if (!empty($dict['DecodeParms']) && preg_match('/\/Predictor\s+(\d+)/', $dict['DecodeParms'], $pm)) {
             $predictor = (int) $pm[1];
+            $cols = $rowBytes;
+            if (preg_match('/\/Columns\s+(\d+)/', $dict['DecodeParms'], $cm)) {
+                $cols = max(1, (int) $cm[1]);
+            }
             if ($predictor >= 10) {
-                $cols = $rowBytes;
-                if (preg_match('/\/Columns\s+(\d+)/', $dict['DecodeParms'], $cm)) {
-                    $cols = max(1, (int) $cm[1]);
-                }
                 $stream = $this->unfilterPngRows($stream, $cols);
+            } elseif ($predictor === 2) {
+                $stream = $this->unfilterTiffRows($stream, $cols);
             }
         }
 
@@ -833,6 +1074,24 @@ class PdfHeaderFooterService
         return $out;
     }
 
+    protected function unfilterTiffRows(string $data, int $cols): string
+    {
+        if ($cols <= 0) {
+            return $data;
+        }
+        $len = strlen($data);
+        $out = '';
+        for ($offset = 0; $offset + $cols <= $len; $offset += $cols) {
+            $prev = 0;
+            for ($i = 0; $i < $cols; $i++) {
+                $val = (ord($data[$offset + $i]) + $prev) & 0xFF;
+                $out .= chr($val);
+                $prev = $val;
+            }
+        }
+        return $out;
+    }
+
     protected function paeth(int $a, int $b, int $c): int
     {
         $p = $a + $b - $c;
@@ -852,8 +1111,13 @@ class PdfHeaderFooterService
         }
 
         if ($entry['type'] === 1) {
-            $chunk = substr($this->pdf, $entry['offset'], 262144);
-            if (preg_match('/^\s*' . $objId . '\s+\d+\s+obj\b([\s\S]*?)endobj/', $chunk, $m)) {
+            $exact = substr($this->pdf, (int) $entry['offset'], 2097152);
+            if (preg_match('/^\s*' . $objId . '\s+\d+\s+obj\b([\s\S]*?)endobj/', (string) $exact, $m)) {
+                return trim($m[1]);
+            }
+            $startOff = max(0, (int) $entry['offset'] - 16);
+            $chunk = substr($this->pdf, $startOff, 2097152);
+            if (preg_match('/(?:^|[\s])' . $objId . '\s+\d+\s+obj\b([\s\S]*?)endobj/', (string) $chunk, $m)) {
                 return trim($m[1]);
             }
             return null;
@@ -870,7 +1134,7 @@ class PdfHeaderFooterService
         return null;
     }
 
-    protected function extractDictAndStream(string $body): ?array
+    protected function extractDictAndStream(string $body, int $depth = 0): ?array
     {
         $pos = strpos($body, '<<');
         if ($pos === false) return null;
@@ -884,10 +1148,21 @@ class PdfHeaderFooterService
             return null;
         }
         $streamArea = $sm[1];
-        if (!empty($dict['Length']) && is_numeric(trim($dict['Length']))) {
-            $slen = (int) trim($dict['Length']);
-            if ($slen <= strlen($streamArea)) {
-                return [$dict, substr($streamArea, 0, $slen)];
+        if (!empty($dict['Length'])) {
+            $lenVal = trim($dict['Length']);
+            if (is_numeric($lenVal)) {
+                $slen = (int) $lenVal;
+                if ($slen >= 0 && $slen <= strlen($streamArea)) {
+                    return [$dict, substr($streamArea, 0, $slen)];
+                }
+            } elseif ($depth === 0 && preg_match('/^(\d+)\s+\d+\s+R$/', $lenVal, $lm)) {
+                $lenBody = $this->readRawObjectBody((int) $lm[1]);
+                if ($lenBody !== null && is_numeric(trim($lenBody))) {
+                    $slen = (int) trim($lenBody);
+                    if ($slen >= 0 && $slen <= strlen($streamArea)) {
+                        return [$dict, substr($streamArea, 0, $slen)];
+                    }
+                }
             }
         }
         if (preg_match('/^([\s\S]*?)(?:\r?\n)?endstream/', $streamArea, $em)) {
@@ -907,7 +1182,7 @@ class PdfHeaderFooterService
         [$dict, $rawStream] = $extracted;
         $data = $rawStream;
         if (isset($dict['Filter']) && str_contains($dict['Filter'], 'FlateDecode')) {
-            $decoded = @gzuncompress($rawStream);
+            $decoded = $this->inflatePdfStream($rawStream);
             if ($decoded === false) {
                 return [];
             }
@@ -926,12 +1201,16 @@ class PdfHeaderFooterService
         for ($i = 0; $i < $n; $i++) {
             $pairs[] = [(int) $nums[0][$i * 2], (int) $nums[0][$i * 2 + 1]];
         }
+        usort($pairs, fn($a, $b) => $a[1] <=> $b[1]);
 
         $map = [];
+        $payloadLen = strlen($payload);
         for ($i = 0; $i < count($pairs); $i++) {
             [$id, $off] = $pairs[$i];
-            $nextOff = ($i + 1 < count($pairs)) ? $pairs[$i + 1][1] : strlen($payload);
-            $map[$id] = trim(substr($payload, $off, $nextOff - $off));
+            $nextOff = ($i + 1 < count($pairs)) ? $pairs[$i + 1][1] : $payloadLen;
+            if ($off >= 0 && $nextOff >= $off && $off <= $payloadLen) {
+                $map[$id] = trim(substr($payload, $off, $nextOff - $off));
+            }
         }
         return $map;
     }
@@ -979,6 +1258,13 @@ class PdfHeaderFooterService
 
     protected function parseBox(string $str): ?array
     {
+        $str = trim($str);
+        if (preg_match('/^(\d+)\s+\d+\s+R$/', $str, $rm)) {
+            $resolved = $this->readRawObjectBody((int) $rm[1]);
+            if ($resolved !== null) {
+                $str = $resolved;
+            }
+        }
         if (preg_match('/\[\s*([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s*\]/', $str, $m)) {
             return [(float) $m[1], (float) $m[2], (float) $m[3], (float) $m[4]];
         }
@@ -1193,8 +1479,11 @@ class PdfHeaderFooterService
         }
 
         $rootRef = $this->trailer['Root'];
+        $prevClause = ($this->lastXrefOffset > 0 && !$this->usedFallbackScan)
+            ? (" /Prev {$this->lastXrefOffset}")
+            : '';
 
-        if (!$this->usesXrefStream) {
+        if (!$this->usesXrefStream && !$this->usedFallbackScan) {
             $xrefPos = strlen($out);
             $out .= "xref\n";
             foreach ($this->groupContiguousIds(array_keys($offsets)) as [$start, $count]) {
@@ -1203,29 +1492,48 @@ class PdfHeaderFooterService
                     $out .= sprintf("%010d 00000 n \n", $offsets[$id]);
                 }
             }
-            $out .= "trailer\n<< /Size {$nextId} /Root {$rootRef} /Prev {$this->lastXrefOffset} >>\n";
+            $out .= "trailer\n<< /Size {$nextId} /Root {$rootRef}{$prevClause} >>\n";
             $out .= "startxref\n{$xrefPos}\n%%EOF\n";
             return $out;
         }
 
         // Write PDF 1.5+ /Type /XRef stream incremental update
+        // If fallback scanner rebuilt the whole xref without a valid previous table, include all existing objects cleanly
+        $type2Entries = [];
+        if ($this->usedFallbackScan) {
+            foreach ($this->xref as $existingId => $entry) {
+                if (isset($offsets[$existingId])) {
+                    continue;
+                }
+                if ($entry['type'] === 1) {
+                    $offsets[$existingId] = $entry['offset'];
+                } elseif ($entry['type'] === 2) {
+                    $type2Entries[$existingId] = $entry;
+                }
+            }
+        }
         $xrefObjId = $nextId++;
         $xrefPos = strlen($out);
         $offsets[$xrefObjId] = $xrefPos;
-        ksort($offsets);
 
+        $allIds = array_unique(array_merge(array_keys($offsets), array_keys($type2Entries)));
         $indexArr = [];
         $bin = '';
-        foreach ($this->groupContiguousIds(array_keys($offsets)) as [$start, $count]) {
+        foreach ($this->groupContiguousIds($allIds) as [$start, $count]) {
             $indexArr[] = $start;
             $indexArr[] = $count;
             for ($id = $start; $id < $start + $count; $id++) {
-                $bin .= pack('CNn', 1, $offsets[$id], 0);
+                if (isset($offsets[$id])) {
+                    $bin .= pack('CNn', 1, $offsets[$id], 0);
+                } else {
+                    $t2 = $type2Entries[$id];
+                    $bin .= pack('CNn', 2, $t2['stmId'], $t2['index']);
+                }
             }
         }
 
         $indexStr = implode(' ', $indexArr);
-        $xrefDict = "<< /Type /XRef /Size {$nextId} /Root {$rootRef} /Prev {$this->lastXrefOffset} /Index [{$indexStr}] /W [1 4 2] /Length " . strlen($bin) . " >>";
+        $xrefDict = "<< /Type /XRef /Size {$nextId} /Root {$rootRef}{$prevClause} /Index [{$indexStr}] /W [1 4 2] /Length " . strlen($bin) . " >>";
         $out .= "{$xrefObjId} 0 obj\n{$xrefDict}\nstream\n{$bin}\nendstream\nendobj\n";
         $out .= "startxref\n{$xrefPos}\n%%EOF\n";
 

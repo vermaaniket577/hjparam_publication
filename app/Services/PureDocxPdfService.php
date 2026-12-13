@@ -24,7 +24,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PureDocxPdfService
 {
-    protected const RENDERER_VERSION = 'pure_v7';
+    protected const RENDERER_VERSION = 'pure_v8';
 
     protected const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     protected const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -936,6 +936,11 @@ class PureDocxPdfService
     }
 
     protected function buildFooterStream(int $pageNum, int $totalPages): string
+    {
+        return $this->buildDefaultImage2FooterStream($pageNum, $totalPages);
+    }
+
+    protected function buildLegacyFooterStream(int $pageNum, int $totalPages): string
     {
         if (!$this->footerData) {
             return $this->buildDefaultImage2FooterStream($pageNum, $totalPages);
