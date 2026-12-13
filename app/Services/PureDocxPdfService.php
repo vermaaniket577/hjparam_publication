@@ -476,14 +476,18 @@ class PureDocxPdfService
                 $combined .= $tn->textContent;
             }
 
-            // Preserve green "HJPARAM" + gray "Publication | Open Access..." split across two runs
+            // Preserve green "HJPARAM" + gray "Publication | Open Access..." split across runs
             if (preg_match('/HJPARAM\s+Publication\b/i', $combined)) {
-                foreach ($tNodes as $idx => $tn) {
-                    if ($idx > 0 && preg_match('/^\s*Publication\b/i', $tn->textContent)) {
-                        $prevTxt = $tNodes->item($idx - 1)?->textContent ?? '';
-                        if (stripos($prevTxt, 'HJPARAM') !== false) {
-                            $tn->textContent = preg_replace('/^(\s*)Publication\b/i', '$1Intellectual Services & Technology', $tn->textContent);
-                        }
+                $seenHjparam = false;
+                foreach ($tNodes as $tn) {
+                    $curTxt = $tn->textContent;
+                    if ($seenHjparam && preg_match('/^\s*Publication\b/i', $curTxt)) {
+                        $tn->textContent = preg_replace('/^(\s*)Publication\b/i', '$1Intellectual Services & Technology', $curTxt);
+                        $seenHjparam = false;
+                    } elseif (stripos($curTxt, 'HJPARAM') !== false) {
+                        $seenHjparam = true;
+                    } elseif (trim($curTxt) !== '') {
+                        $seenHjparam = false;
                     }
                 }
                 // Recompute combined after targeted run fix

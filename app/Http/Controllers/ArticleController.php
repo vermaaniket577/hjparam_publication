@@ -6,6 +6,7 @@ use App\Models\Article;
 use App\Services\AcademicPdfService;
 use App\Services\DocxConverterService;
 use App\Services\DocxToPdfService;
+use App\Services\PdfHeaderFooterService;
 use App\Services\PureDocxPdfService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -71,30 +72,6 @@ class ArticleController extends Controller
             'Expires' => '0',
         ];
 
-        // 2. Priority 1: Exact uploaded PDF file on disk (Admin pdf_path or submission PDF when no Word override)
-        $realPdfPath = $article->resolveRealPdfPath();
-        if ($realPdfPath) {
-            return response()->file($realPdfPath, array_merge($noCacheHeaders, [
-                'Content-Type' => 'application/pdf',
-                'Content-Disposition' => 'inline; filename="' . $filename . '"',
-            ]));
-        }
-
-        // 3. Priority 2: Exact uploaded PDF in submission binary_content (only if admin did not upload a Word override on disk)
-        $hasExplicitWordOverride = !empty($article->manuscript_path)
-            && $article->locateFileOnDisk($article->manuscript_path) !== null;
-
-        if (!$hasExplicitWordOverride) {
-            $binStr = $article->getSubmissionBinaryContent();
-            if ($article->isPdfBinary($binStr)) {
-                return response($binStr, 200, array_merge($noCacheHeaders, [
-                    'Content-Type' => 'application/pdf',
-                    'Content-Disposition' => 'inline; filename="' . $filename . '"',
-                    'Content-Length' => strlen($binStr),
-                ]));
-            }
-        }
-
         $issueMonth = $volume && $volume->month ? $volume->month : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('F') : date('F'));
         $issueYear = $volume && $volume->year ? $volume->year : ($issue && $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('Y') : date('Y'));
         $pagesRange = $article->formatted_pages;
@@ -126,6 +103,39 @@ class ArticleController extends Controller
             'accepted_date' => $acceptedDate,
             'published_date' => $publishedDate,
         ];
+
+        // 2. Priority 1: Uploaded PDF file on disk (automatically stamped with Image 1 header & Image 2 footer)
+        $realPdfPath = $article->resolveRealPdfPath();
+        if ($realPdfPath) {
+            $stampedPdf = PdfHeaderFooterService::stampFile($realPdfPath, $articleMeta);
+            $servePath = ($stampedPdf && file_exists($stampedPdf)) ? $stampedPdf : $realPdfPath;
+            return response()->file($servePath, array_merge($noCacheHeaders, [
+                'Content-Type' => 'application/pdf',
+                'Content-Disposition' => 'inline; filename="' . $filename . '"',
+            ]));
+        }
+
+        // 3. Priority 2: Uploaded PDF in submission binary_content (automatically stamped with Image 1 header & Image 2 footer)
+        $hasExplicitWordOverride = !empty($article->manuscript_path)
+            && $article->locateFileOnDisk($article->manuscript_path) !== null;
+
+        if (!$hasExplicitWordOverride) {
+            $binStr = $article->getSubmissionBinaryContent();
+            if ($article->isPdfBinary($binStr)) {
+                $stampedPdf = PdfHeaderFooterService::stampBinary($binStr, $articleMeta);
+                if ($stampedPdf && file_exists($stampedPdf)) {
+                    return response()->file($stampedPdf, array_merge($noCacheHeaders, [
+                        'Content-Type' => 'application/pdf',
+                        'Content-Disposition' => 'inline; filename="' . $filename . '"',
+                    ]));
+                }
+                return response($binStr, 200, array_merge($noCacheHeaders, [
+                    'Content-Type' => 'application/pdf',
+                    'Content-Disposition' => 'inline; filename="' . $filename . '"',
+                    'Content-Length' => strlen($binStr),
+                ]));
+            }
+        }
 
         // 4. Priority 3: Convert uploaded Word document (.docx / .doc) on disk to a faithful PDF
         //    preserving the exact uploaded formatting (headers, logo, footers, styles, tables, figures, 2-column layout)

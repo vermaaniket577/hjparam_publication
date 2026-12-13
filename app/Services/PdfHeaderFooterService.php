@@ -1,0 +1,1066 @@
+<?php
+
+namespace App\Services;
+
+use Illuminate\Support\Facades\Log;
+
+/**
+ * Pure-PHP PDF Header & Footer Branding Stamper.
+ *
+ * Applies the official HJPARAM Image 1 Header (logo, complete Journal Name,
+ * "HJPARAM Intellectual Services & Technology | Open Access | Peer Reviewed",
+ * ISSN, Vol/Issue/Month/Year/pp., DOI, and blue rule) and Image 2 Footer
+ * (https://hjparam.com, CC BY 4.0 copyright, Page X of Y) onto any uploaded PDF
+ * (supporting both classic xref PDF 1.3/1.4 and compressed XRef/ObjStm PDF 1.5+).
+ */
+class PdfHeaderFooterService
+{
+    protected const STAMPER_VERSION = 'stamp_v1';
+
+    protected string $pdf = '';
+    protected array $xref = [];
+    protected array $objStmCache = [];
+    protected array $trailer = [];
+    protected bool $usesXrefStream = false;
+    protected int $lastXrefOffset = 0;
+
+    /**
+     * Stamp a PDF file on disk and return path to cached stamped PDF (or null on skip/failure).
+     */
+    public static function stampFile(string $pdfPath, array $meta): ?string
+    {
+        if (empty($pdfPath) || !file_exists($pdfPath) || !is_readable($pdfPath)) {
+            return null;
+        }
+        $bytes = @file_get_contents($pdfPath);
+        if (!$bytes || !str_contains(substr($bytes, 0, 1024), '%PDF-')) {
+            return null;
+        }
+
+        $hash = md5($pdfPath . '_' . filemtime($pdfPath) . '_' . filesize($pdfPath) . '_' . json_encode($meta));
+        return self::stampWithCache($bytes, $hash, $meta);
+    }
+
+    /**
+     * Stamp raw PDF binary bytes and return path to cached stamped PDF (or null on skip/failure).
+     */
+    public static function stampBinary(string $pdfBytes, array $meta): ?string
+    {
+        if (empty($pdfBytes) || !str_contains(substr($pdfBytes, 0, 1024), '%PDF-')) {
+            return null;
+        }
+
+        $hash = md5(md5($pdfBytes) . '_' . json_encode($meta));
+        return self::stampWithCache($pdfBytes, $hash, $meta);
+    }
+
+    protected static function stampWithCache(string $pdfBytes, string $hash, array $meta): ?string
+    {
+        try {
+            $cacheDir = storage_path('app/private/articles/pdf');
+            if (!is_dir($cacheDir)) {
+                @mkdir($cacheDir, 0755, true);
+            }
+            $cached = $cacheDir . '/' . self::STAMPER_VERSION . '_' . $hash . '.pdf';
+            if (file_exists($cached) && filesize($cached) > 500) {
+                return $cached;
+            }
+
+            $svc = new self();
+            $stamped = $svc->applyOverlay($pdfBytes, $meta);
+            if ($stamped && str_starts_with($stamped, '%PDF-')) {
+                @file_put_contents($cached, $stamped);
+                if (file_exists($cached) && filesize($cached) > 500) {
+                    return $cached;
+                }
+                $tmp = sys_get_temp_dir() . '/' . self::STAMPER_VERSION . '_' . $hash . '.pdf';
+                @file_put_contents($tmp, $stamped);
+                if (file_exists($tmp) && filesize($tmp) > 500) {
+                    return $tmp;
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::warning('PdfHeaderFooterService skipped stamping: ' . $e->getMessage());
+        }
+
+        return null;
+    }
+
+    /**
+     * Apply Image 1 header & Image 2 footer overlay via incremental PDF update.
+     */
+    public function applyOverlay(string $pdfBytes, array $meta): ?string
+    {
+        $this->pdf = $pdfBytes;
+        $this->xref = [];
+        $this->objStmCache = [];
+        $this->trailer = [];
+        $this->usesXrefStream = false;
+
+        if (!$this->parseXrefChain()) {
+            return null;
+        }
+
+        // Skip encrypted PDFs
+        if (!empty($this->trailer['Encrypt'])) {
+            return null;
+        }
+
+        $rootRef = $this->trailer['Root'] ?? null;
+        if (!$rootRef || !preg_match('/(\d+)\s+\d+\s+R/', $rootRef, $rm)) {
+            return null;
+        }
+        $catalogId = (int) $rm[1];
+        $catalogDict = $this->readObjectDict($catalogId);
+        if (!$catalogDict || empty($catalogDict['Pages']) || !preg_match('/(\d+)\s+\d+\s+R/', $catalogDict['Pages'], $pm)) {
+            return null;
+        }
+
+        $pagesRootId = (int) $pm[1];
+        $pages = [];
+        $this->collectPages($pagesRootId, [], $pages);
+        if (empty($pages)) {
+            return null;
+        }
+
+        $nextId = max(array_keys($this->xref) ?: [1]) + 1;
+        $newObjects = [];
+
+        // Shared Font XObjects
+        $f1Id = $nextId++;
+        $newObjects[$f1Id] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        $f2Id = $nextId++;
+        $newObjects[$f2Id] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>";
+
+        // Shared Logo XObject
+        $logoId = null;
+        $logoInfo = $this->loadLogoJpeg();
+        if ($logoInfo) {
+            $logoId = $nextId++;
+            $newObjects[$logoId] = sprintf(
+                "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream",
+                $logoInfo['w'],
+                $logoInfo['h'],
+                strlen($logoInfo['data']),
+                $logoInfo['data']
+            );
+        }
+
+        // Shared q wrapper stream to isolate existing page CTM state
+        $qId = $nextId++;
+        $qBody = "q\n";
+        $newObjects[$qId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($qBody), $qBody);
+
+        $totalPages = count($pages);
+        $updatedResourcesCache = [];
+
+        foreach ($pages as $idx => $page) {
+            $pageNum = $idx + 1;
+            $rotate = (int) ($page['Rotate'] ?? 0);
+            if ($rotate % 360 !== 0) {
+                continue; // Leave landscape-rotated pages untouched
+            }
+
+            $box = $page['CropBox'] ?? ($page['MediaBox'] ?? [0.0, 0.0, 595.28, 841.89]);
+            if (count($box) < 4) {
+                continue;
+            }
+            $x0 = (float) $box[0];
+            $y0 = (float) $box[1];
+            $x1 = (float) $box[2];
+            $y1 = (float) $box[3];
+            if (($x1 - $x0) < 300 || ($y1 - $y0) < 400) {
+                continue;
+            }
+
+            $overlayStream = "\nQ\nq\n" . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoId !== null) . "\nQ\n";
+            $overlayId = $nextId++;
+            $compressed = function_exists('gzcompress') ? @gzcompress($overlayStream, 9) : false;
+            if ($compressed !== false && strlen($compressed) < strlen($overlayStream)) {
+                $newObjects[$overlayId] = sprintf("<< /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream", strlen($compressed), $compressed);
+            } else {
+                $newObjects[$overlayId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($overlayStream), $overlayStream);
+            }
+
+            // Build updated /Contents array
+            $origContents = $page['ContentsRaw'] ?? '';
+            $contentRefs = [];
+            if (preg_match_all('/(\d+\s+\d+\s+R)/', $origContents, $cm)) {
+                $contentRefs = $cm[1];
+            }
+            if (empty($contentRefs)) {
+                continue;
+            }
+            $newContentsVal = '[' . "{$qId} 0 R " . implode(' ', $contentRefs) . " {$overlayId} 0 R" . ']';
+
+            // Update /Resources (either inline or indirect reference)
+            $resRaw = $page['ResourcesRaw'] ?? '<< >>';
+            $newResVal = null;
+            if (preg_match('/^\s*(\d+)\s+\d+\s+R\s*$/', $resRaw, $rmRes)) {
+                $resObjId = (int) $rmRes[1];
+                if (!isset($updatedResourcesCache[$resObjId])) {
+                    $origResBody = $this->readRawObjectBody($resObjId);
+                    $mergedRes = $this->mergeOverlayResources($origResBody ?: '<< >>', $f1Id, $f2Id, $logoId);
+                    $newObjects[$resObjId] = $mergedRes;
+                    $updatedResourcesCache[$resObjId] = true;
+                }
+                $newResVal = "{$resObjId} 0 R";
+            } else {
+                $newResVal = $this->mergeOverlayResources($resRaw, $f1Id, $f2Id, $logoId);
+            }
+
+            // Rewrite Page object dict with updated /Contents and /Resources
+            $origPageBody = $this->readRawObjectBody($page['id']);
+            if (!$origPageBody) {
+                continue;
+            }
+            $newPageBody = $this->replaceDictEntry($origPageBody, 'Contents', $newContentsVal);
+            $newPageBody = $this->replaceDictEntry($newPageBody, 'Resources', $newResVal);
+            $newObjects[$page['id']] = $newPageBody;
+        }
+
+        if (count($newObjects) <= ($logoId ? 4 : 3)) {
+            return null; // Nothing updated
+        }
+
+        return $this->appendIncrementalUpdate($newObjects, $nextId);
+    }
+
+    // =========================================================================
+    // OVERLAY DRAWING (IMAGE 1 HEADER & IMAGE 2 FOOTER)
+    // =========================================================================
+
+    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, bool $hasLogo): string
+    {
+        $out = '';
+        $pageW = $x1 - $x0;
+        $marginL = min(54.0, max(36.0, $pageW * 0.09));
+        $marginR = min(54.0, max(36.0, $pageW * 0.09));
+        $xLeft = $x0 + $marginL;
+        $xRight = $x1 - $marginR;
+
+        // 1. White-out header band so old "HJPARAM Publication" or placeholders are cleanly covered
+        // Header bottom rule sits around y1 - 68.5; body / RESEARCH ARTICLE bar sits at <= y1 - 75
+        $maskTop = $y1;
+        $maskBottom = $y1 - 69.5;
+        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 20.0, $maskBottom, $pageW - 40.0, $maskTop - $maskBottom);
+
+        $topY = $y1 - 21.0;
+        $textLeftX = $xLeft;
+        if ($hasLogo) {
+            $logoW = 24.0;
+            $logoH = 28.0;
+            $out .= sprintf("q %.2F 0 0 %.2F %.2F %.2F cm /ImHJP Do Q\n", $logoW, $logoH, $xLeft, $topY - $logoH);
+            $textLeftX = $xLeft + 30.0;
+        }
+
+        $journalTitle = $meta['journal_title'] ?? 'HJPARAM International Journal';
+        $vol = $meta['volume'] ?? '1';
+        $iss = $meta['issue'] ?? '1';
+        $month = trim((string) ($meta['month'] ?? date('F')));
+        $year = $meta['year'] ?? date('Y');
+        $pagesRange = trim((string) ($meta['pages'] ?? '01–08'));
+        $monthYear = trim(($month !== '' && strcasecmp($month, 'Regular') !== 0 ? ($month . ' ') : '') . $year);
+        $issn = $meta['issn'] ?? 'XXXX-XXXX';
+        $issnText = (stripos($issn, 'online') !== false || stripos($issn, 'applied') !== false)
+            ? ('ISSN: ' . $issn)
+            : ("ISSN: {$issn} (Online)");
+        $volLine = "Vol. {$vol}, Issue {$iss} ({$monthYear}), pp. {$pagesRange}";
+        $doiLine = 'DOI: ' . (!empty($meta['doi']) ? $meta['doi'] : '10.XXXXX/hjparam.XXXX');
+
+        // Right-aligned metadata block
+        $rSize = 7.5;
+        $w1 = $this->measureString($issnText, false, $rSize);
+        $w2 = $this->measureString($volLine, false, $rSize);
+        $w3 = $this->measureString($doiLine, false, $rSize);
+        $rightBlockW = max($w1, $w2, $w3, 130.0);
+
+        $out .= $this->pdfText($xRight - $w1, $topY - 7.5, $issnText, false, $rSize, 0.333, 0.333, 0.333);
+        $out .= $this->pdfText($xRight - $w2, $topY - 17.0, $volLine, false, $rSize, 0.333, 0.333, 0.333);
+        $out .= $this->pdfText($xRight - $w3, $topY - 26.5, $doiLine, false, $rSize, 0.333, 0.333, 0.333);
+
+        // Left: Complete Journal Name (wrap cleanly if very long)
+        $leftMaxW = max(120.0, ($xRight - $rightBlockW - 10.0) - $textLeftX);
+        $titleSize = 10.0;
+        $titleLines = $this->wrapText($journalTitle, true, $titleSize, $leftMaxW);
+        $titleY = $topY - 10.0;
+        if (count($titleLines) > 1) {
+            $titleY = $topY - 8.5;
+        }
+        foreach (array_slice($titleLines, 0, 2) as $tIdx => $tLine) {
+            $out .= $this->pdfText($textLeftX, $titleY - ($tIdx * 11.5), $tLine, true, $titleSize, 0.004, 0.267, 0.545);
+        }
+
+        // Subtitle: green HJPARAM + gray Intellectual Services & Technology | Open Access | Peer Reviewed
+        $subY = $titleY - ((min(2, count($titleLines)) - 1) * 11.5) - 11.5;
+        $pGreen = 'HJPARAM';
+        $pGray = ' Intellectual Services & Technology | Open Access | Peer Reviewed';
+        $gw = $this->measureString($pGreen, true, 7.2);
+        $out .= $this->pdfText($textLeftX, $subY, $pGreen, true, 7.2, 0.353, 0.620, 0.227);
+        $out .= $this->pdfText($textLeftX + $gw, $subY, $pGray, false, 7.2, 0.333, 0.333, 0.333);
+
+        // Clean blue divider rule (Image 1)
+        $ruleY = min($topY - 34.0, $subY - 7.5);
+        $out .= sprintf("1.50 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $ruleY, $xRight, $ruleY);
+
+        // 2. White-out footer band and draw Image 2 Footer
+        $fMaskTop = $y0 + 39.0;
+        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 20.0, $y0, $pageW - 40.0, $fMaskTop - $y0);
+
+        $fy = $y0 + 22.0;
+        $fSize = 7.5;
+        $out .= sprintf("0.60 w 0.153 0.659 0.643 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $fy + 11.0, $xRight, $fy + 11.0);
+
+        $leftUrl = 'https://hjparam.com';
+        $out .= $this->pdfText($xLeft, $fy, $leftUrl, false, $fSize, 0.106, 0.373, 0.659);
+        $lw = $this->measureString($leftUrl, false, $fSize);
+        $out .= sprintf("0.40 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $fy - 1.5, $xLeft + $lw, $fy - 1.5);
+
+        $publisherName = $meta['publisher_name'] ?? 'HJPARAM Intellectual Services & Technology';
+        $centerTxt = "© {$year} The Author(s). Published by {$publisherName} under CC BY 4.0";
+        $cw = $this->measureString($centerTxt, false, $fSize);
+        $cx = max($xLeft + $lw + 6.0, $x0 + ($pageW - $cw) / 2.0);
+        $out .= $this->pdfText($cx, $fy, $centerTxt, false, $fSize, 0.333, 0.333, 0.333);
+
+        [$displayPage, $displayTotal] = $this->resolveDisplayPages($pageNum, $totalPages, $pagesRange);
+        $p1 = 'Page ';
+        $p2 = (string) $displayPage;
+        $p3 = ' of ' . (string) $displayTotal;
+        $pw1 = $this->measureString($p1, false, $fSize);
+        $pw2 = $this->measureString($p2, true, $fSize);
+        $pw3 = $this->measureString($p3, false, $fSize);
+        $sx = $xRight - ($pw1 + $pw2 + $pw3);
+        $out .= $this->pdfText($sx, $fy, $p1, false, $fSize, 0.333, 0.333, 0.333);
+        $out .= $this->pdfText($sx + $pw1, $fy, $p2, true, $fSize, 0.004, 0.267, 0.545);
+        $out .= $this->pdfText($sx + $pw1 + $pw2, $fy, $p3, false, $fSize, 0.333, 0.333, 0.333);
+
+        return $out;
+    }
+
+    protected function resolveDisplayPages(int $pageNum, int $totalPages, string $pagesRange): array
+    {
+        if ($pagesRange !== '' && preg_match('/^\s*(\d+)\s*[-–—]\s*(\d+)\s*$/u', $pagesRange, $m)) {
+            $sp = (int) $m[1];
+            $ep = (int) $m[2];
+            if ($sp >= 1 && $ep >= $sp) {
+                $displayPage = $sp + $pageNum - 1;
+                $displayTotal = ($ep - $sp + 1 === $totalPages) ? $ep : ($sp + $totalPages - 1);
+                return [$displayPage, $displayTotal];
+            }
+        }
+        return [$pageNum, $totalPages];
+    }
+
+    // =========================================================================
+    // LOW-LEVEL PDF PARSER (CLASSIC XREF + PDF 1.5 XREF STREAM + OBJSTM)
+    // =========================================================================
+
+    protected function parseXrefChain(): bool
+    {
+        $tail = substr($this->pdf, -2048);
+        if (!preg_match_all('/startxref\s+(\d+)/', $tail, $m) || empty($m[1])) {
+            return false;
+        }
+        $offset = (int) end($m[1]);
+        $this->lastXrefOffset = $offset;
+
+        $visited = [];
+        $isPrimary = true;
+
+        while ($offset > 0 && !isset($visited[$offset])) {
+            $visited[$offset] = true;
+            $slice = substr($this->pdf, $offset, 64);
+            if ($slice === false || $slice === '') {
+                return false;
+            }
+
+            if (preg_match('/^\s*xref\b/', $slice)) {
+                $prev = $this->parseClassicXrefAt($offset, $isPrimary);
+            } else {
+                if ($isPrimary) {
+                    $this->usesXrefStream = true;
+                }
+                $prev = $this->parseXrefStreamAt($offset, $isPrimary);
+            }
+
+            if ($prev === false) {
+                return false;
+            }
+            $isPrimary = false;
+            $offset = (int) $prev;
+        }
+
+        return !empty($this->xref) && !empty($this->trailer['Root']);
+    }
+
+    protected function parseClassicXrefAt(int $offset, bool $isPrimary): int|false
+    {
+        $chunk = substr($this->pdf, $offset);
+        if (!preg_match('/^\s*xref\s+([\s\S]*?)trailer\s*(<<[\s\S]*?>>)/', $chunk, $m)) {
+            return false;
+        }
+
+        $tableBody = trim($m[1]);
+        $trailerStr = $m[2];
+        $trailerDict = $this->parseFlatDict($trailerStr);
+        if ($isPrimary) {
+            $this->trailer = $trailerDict;
+        } else {
+            $this->trailer += $trailerDict;
+        }
+
+        $lines = preg_split('/\r?\n/', $tableBody);
+        $i = 0;
+        $totalLines = count($lines);
+        while ($i < $totalLines) {
+            $line = trim($lines[$i]);
+            $i++;
+            if ($line === '') continue;
+            if (preg_match('/^(\d+)\s+(\d+)$/', $line, $hm)) {
+                $startId = (int) $hm[1];
+                $count = (int) $hm[2];
+                for ($k = 0; $k < $count && $i < $totalLines; $k++, $i++) {
+                    $entryLine = trim($lines[$i]);
+                    if (preg_match('/^(\d{10})\s+(\d{5})\s+([nf])/', $entryLine, $em)) {
+                        $objId = $startId + $k;
+                        if (!isset($this->xref[$objId]) && $em[3] === 'n') {
+                            $this->xref[$objId] = ['type' => 1, 'offset' => (int) $em[1]];
+                        }
+                    }
+                }
+            }
+        }
+
+        return isset($trailerDict['Prev']) ? (int) $trailerDict['Prev'] : 0;
+    }
+
+    protected function parseXrefStreamAt(int $offset, bool $isPrimary): int|false
+    {
+        $chunk = substr($this->pdf, $offset, 512000);
+        if (!preg_match('/^\s*\d+\s+\d+\s+obj\b([\s\S]*?)endobj/', $chunk, $m)) {
+            return false;
+        }
+        $body = $m[1];
+        $extracted = $this->extractDictAndStream($body);
+        if (!$extracted) {
+            return false;
+        }
+        [$dict, $rawStream] = $extracted;
+
+        if ($isPrimary) {
+            $this->trailer = $dict;
+        } else {
+            $this->trailer += $dict;
+        }
+
+        $stream = $rawStream;
+        if (isset($dict['Filter']) && str_contains($dict['Filter'], 'FlateDecode')) {
+            $decoded = @gzuncompress($rawStream);
+            if ($decoded === false) {
+                return false;
+            }
+            $stream = $decoded;
+        }
+
+        // Parse /W [w1 w2 w3]
+        if (empty($dict['W']) || !preg_match_all('/\d+/', $dict['W'], $wm) || count($wm[0]) < 3) {
+            return false;
+        }
+        $w1 = (int) $wm[0][0];
+        $w2 = (int) $wm[0][1];
+        $w3 = (int) $wm[0][2];
+        $rowBytes = $w1 + $w2 + $w3;
+        if ($rowBytes <= 0) {
+            return false;
+        }
+
+        // Handle PNG Predictor if present in /DecodeParms
+        if (!empty($dict['DecodeParms']) && preg_match('/\/Predictor\s+(\d+)/', $dict['DecodeParms'], $pm)) {
+            $predictor = (int) $pm[1];
+            if ($predictor >= 10) {
+                $cols = $rowBytes;
+                if (preg_match('/\/Columns\s+(\d+)/', $dict['DecodeParms'], $cm)) {
+                    $cols = max(1, (int) $cm[1]);
+                }
+                $stream = $this->unfilterPngRows($stream, $cols);
+            }
+        }
+
+        $size = (int) ($dict['Size'] ?? 0);
+        $indexPairs = [0, $size];
+        if (!empty($dict['Index']) && preg_match_all('/\d+/', $dict['Index'], $im) && count($im[0]) >= 2) {
+            $indexPairs = array_map('intval', $im[0]);
+        }
+
+        $pos = 0;
+        $totalLen = strlen($stream);
+        for ($p = 0; $p + 1 < count($indexPairs); $p += 2) {
+            $startId = $indexPairs[$p];
+            $count = $indexPairs[$p + 1];
+            for ($k = 0; $k < $count; $k++) {
+                if ($pos + $rowBytes > $totalLen) {
+                    break;
+                }
+                $type = $w1 > 0 ? $this->unpackUInt(substr($stream, $pos, $w1)) : 1;
+                $f2 = $w2 > 0 ? $this->unpackUInt(substr($stream, $pos + $w1, $w2)) : 0;
+                $f3 = $w3 > 0 ? $this->unpackUInt(substr($stream, $pos + $w1 + $w2, $w3)) : 0;
+                $pos += $rowBytes;
+
+                $objId = $startId + $k;
+                if (!isset($this->xref[$objId])) {
+                    if ($type === 1) {
+                        $this->xref[$objId] = ['type' => 1, 'offset' => $f2];
+                    } elseif ($type === 2) {
+                        $this->xref[$objId] = ['type' => 2, 'stmId' => $f2, 'index' => $f3];
+                    }
+                }
+            }
+        }
+
+        return isset($dict['Prev']) ? (int) $dict['Prev'] : 0;
+    }
+
+    protected function unpackUInt(string $bytes): int
+    {
+        $val = 0;
+        $len = strlen($bytes);
+        for ($i = 0; $i < $len; $i++) {
+            $val = ($val << 8) | ord($bytes[$i]);
+        }
+        return $val;
+    }
+
+    protected function unfilterPngRows(string $data, int $cols): string
+    {
+        $stride = $cols + 1;
+        $len = strlen($data);
+        $out = '';
+        $prevRow = array_fill(0, $cols, 0);
+
+        for ($offset = 0; $offset + $stride <= $len; $offset += $stride) {
+            $filter = ord($data[$offset]);
+            $row = [];
+            for ($i = 0; $i < $cols; $i++) {
+                $raw = ord($data[$offset + 1 + $i]);
+                $left = $i > 0 ? $row[$i - 1] : 0;
+                $up = $prevRow[$i];
+                $upLeft = $i > 0 ? $prevRow[$i - 1] : 0;
+
+                $val = match ($filter) {
+                    0 => $raw,
+                    1 => ($raw + $left) & 0xFF,
+                    2 => ($raw + $up) & 0xFF,
+                    3 => ($raw + (($left + $up) >> 1)) & 0xFF,
+                    4 => ($raw + $this->paeth($left, $up, $upLeft)) & 0xFF,
+                    default => $raw,
+                };
+                $row[$i] = $val;
+                $out .= chr($val);
+            }
+            $prevRow = $row;
+        }
+        return $out;
+    }
+
+    protected function paeth(int $a, int $b, int $c): int
+    {
+        $p = $a + $b - $c;
+        $pa = abs($p - $a);
+        $pb = abs($p - $b);
+        $pc = abs($p - $c);
+        if ($pa <= $pb && $pa <= $pc) return $a;
+        if ($pb <= $pc) return $b;
+        return $c;
+    }
+
+    protected function readRawObjectBody(int $objId): ?string
+    {
+        $entry = $this->xref[$objId] ?? null;
+        if (!$entry) {
+            return null;
+        }
+
+        if ($entry['type'] === 1) {
+            $chunk = substr($this->pdf, $entry['offset'], 262144);
+            if (preg_match('/^\s*' . $objId . '\s+\d+\s+obj\b([\s\S]*?)endobj/', $chunk, $m)) {
+                return trim($m[1]);
+            }
+            return null;
+        }
+
+        if ($entry['type'] === 2) {
+            $stmId = $entry['stmId'];
+            if (!isset($this->objStmCache[$stmId])) {
+                $this->objStmCache[$stmId] = $this->decodeObjStm($stmId);
+            }
+            return $this->objStmCache[$stmId][$objId] ?? null;
+        }
+
+        return null;
+    }
+
+    protected function extractDictAndStream(string $body): ?array
+    {
+        $pos = strpos($body, '<<');
+        if ($pos === false) return null;
+        $len = strlen($body);
+        $i = $pos;
+        $dictRaw = $this->readPdfValue($body, $i, $len);
+        $dict = $this->parseFlatDict($dictRaw);
+
+        $rest = substr($body, $i);
+        if (!preg_match('/^\s*stream(?:\r\n|\n|\r)([\s\S]*)/', $rest, $sm)) {
+            return null;
+        }
+        $streamArea = $sm[1];
+        if (!empty($dict['Length']) && is_numeric(trim($dict['Length']))) {
+            $slen = (int) trim($dict['Length']);
+            if ($slen <= strlen($streamArea)) {
+                return [$dict, substr($streamArea, 0, $slen)];
+            }
+        }
+        if (preg_match('/^([\s\S]*?)(?:\r?\n)?endstream/', $streamArea, $em)) {
+            return [$dict, $em[1]];
+        }
+        return null;
+    }
+
+    protected function decodeObjStm(int $stmId): array
+    {
+        $body = $this->readRawObjectBody($stmId);
+        if (!$body) return [];
+        $extracted = $this->extractDictAndStream($body);
+        if (!$extracted) {
+            return [];
+        }
+        [$dict, $rawStream] = $extracted;
+        $data = $rawStream;
+        if (isset($dict['Filter']) && str_contains($dict['Filter'], 'FlateDecode')) {
+            $decoded = @gzuncompress($rawStream);
+            if ($decoded === false) {
+                return [];
+            }
+            $data = $decoded;
+        }
+
+        $n = (int) ($dict['N'] ?? 0);
+        $first = (int) ($dict['First'] ?? 0);
+        $header = substr($data, 0, $first);
+        $payload = substr($data, $first);
+        if (!preg_match_all('/\d+/', $header, $nums) || count($nums[0]) < $n * 2) {
+            return [];
+        }
+
+        $pairs = [];
+        for ($i = 0; $i < $n; $i++) {
+            $pairs[] = [(int) $nums[0][$i * 2], (int) $nums[0][$i * 2 + 1]];
+        }
+
+        $map = [];
+        for ($i = 0; $i < count($pairs); $i++) {
+            [$id, $off] = $pairs[$i];
+            $nextOff = ($i + 1 < count($pairs)) ? $pairs[$i + 1][1] : strlen($payload);
+            $map[$id] = trim(substr($payload, $off, $nextOff - $off));
+        }
+        return $map;
+    }
+
+    protected function readObjectDict(int $objId): ?array
+    {
+        $body = $this->readRawObjectBody($objId);
+        if (!$body) return null;
+        return $this->parseFlatDict($body);
+    }
+
+    protected function collectPages(int $nodeId, array $inherited, array &$pages): void
+    {
+        $dict = $this->readObjectDict($nodeId);
+        if (!$dict) return;
+
+        $merged = $inherited;
+        foreach (['MediaBox', 'CropBox', 'Rotate', 'Resources'] as $k) {
+            if (isset($dict[$k])) {
+                $merged[$k] = $dict[$k];
+            }
+        }
+
+        $type = trim((string) ($dict['Type'] ?? ''));
+        if ($type === '/Pages' || isset($dict['Kids'])) {
+            if (!empty($dict['Kids']) && preg_match_all('/(\d+)\s+\d+\s+R/', $dict['Kids'], $km)) {
+                foreach ($km[1] as $kidId) {
+                    $this->collectPages((int) $kidId, $merged, $pages);
+                }
+            }
+            return;
+        }
+
+        if ($type === '/Page' || isset($dict['Contents'])) {
+            $pages[] = [
+                'id' => $nodeId,
+                'MediaBox' => $this->parseBox($merged['MediaBox'] ?? ''),
+                'CropBox' => $this->parseBox($merged['CropBox'] ?? ''),
+                'Rotate' => isset($merged['Rotate']) ? (int) trim($merged['Rotate']) : 0,
+                'ContentsRaw' => $dict['Contents'] ?? '',
+                'ResourcesRaw' => $merged['Resources'] ?? '<< >>',
+            ];
+        }
+    }
+
+    protected function parseBox(string $str): ?array
+    {
+        if (preg_match('/\[\s*([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s*\]/', $str, $m)) {
+            return [(float) $m[1], (float) $m[2], (float) $m[3], (float) $m[4]];
+        }
+        return null;
+    }
+
+    /**
+     * Parse top-level entries of a PDF dictionary (handling nested << >>, [ ], ( ) cleanly).
+     */
+    protected function parseFlatDict(string $raw): array
+    {
+        $start = strpos($raw, '<<');
+        if ($start === false) return [];
+        $len = strlen($raw);
+        $i = $start + 2;
+        $entries = [];
+
+        while ($i < $len) {
+            $this->skipPdfWs($raw, $i, $len);
+            if ($i + 1 < $len && $raw[$i] === '>' && $raw[$i + 1] === '>') {
+                break;
+            }
+            if ($raw[$i] !== '/') {
+                $i++;
+                continue;
+            }
+            $i++;
+            $keyStart = $i;
+            while ($i < $len && !ctype_space($raw[$i]) && !in_array($raw[$i], ['/', '<', '>', '[', ']', '(', ')'], true)) {
+                $i++;
+            }
+            $key = substr($raw, $keyStart, $i - $keyStart);
+            $this->skipPdfWs($raw, $i, $len);
+            $val = $this->readPdfValue($raw, $i, $len);
+            if ($key !== '') {
+                $entries[$key] = trim($val);
+            }
+        }
+
+        return $entries;
+    }
+
+    protected function skipPdfWs(string $s, int &$i, int $len): void
+    {
+        while ($i < $len) {
+            if (ctype_space($s[$i])) {
+                $i++;
+            } elseif ($s[$i] === '%') {
+                while ($i < $len && $s[$i] !== "\n" && $s[$i] !== "\r") $i++;
+            } else {
+                break;
+            }
+        }
+    }
+
+    protected function readPdfValue(string $s, int &$i, int $len): string
+    {
+        if ($i >= $len) return '';
+        $start = $i;
+        $ch = $s[$i];
+
+        if ($ch === '<' && $i + 1 < $len && $s[$i + 1] === '<') {
+            $depth = 0;
+            while ($i < $len) {
+                if ($i + 1 < $len && $s[$i] === '<' && $s[$i + 1] === '<') { $depth++; $i += 2; }
+                elseif ($i + 1 < $len && $s[$i] === '>' && $s[$i + 1] === '>') { $depth--; $i += 2; if ($depth <= 0) break; }
+                elseif ($s[$i] === '(') { $this->readPdfValue($s, $i, $len); }
+                else { $i++; }
+            }
+            return substr($s, $start, $i - $start);
+        }
+
+        if ($ch === '[') {
+            $depth = 0;
+            while ($i < $len) {
+                if ($s[$i] === '[') $depth++;
+                elseif ($s[$i] === ']') { $depth--; $i++; if ($depth <= 0) break; else continue; }
+                elseif ($s[$i] === '(') { $this->readPdfValue($s, $i, $len); continue; }
+                $i++;
+            }
+            return substr($s, $start, $i - $start);
+        }
+
+        if ($ch === '(') {
+            $depth = 0;
+            while ($i < $len) {
+                if ($s[$i] === '\\') { $i += 2; continue; }
+                if ($s[$i] === '(') $depth++;
+                elseif ($s[$i] === ')') { $depth--; $i++; if ($depth <= 0) break; else continue; }
+                $i++;
+            }
+            return substr($s, $start, $i - $start);
+        }
+
+        if ($ch === '<') {
+            $i++;
+            while ($i < $len && $s[$i] !== '>') $i++;
+            if ($i < $len) $i++;
+            return substr($s, $start, $i - $start);
+        }
+
+        if ($ch === '/') {
+            $i++;
+            while ($i < $len && !ctype_space($s[$i]) && !in_array($s[$i], ['<', '>', '[', ']', '(', ')', '/'], true)) {
+                $i++;
+            }
+            return substr($s, $start, $i - $start);
+        }
+
+        // Token (could be "N 0 R")
+        while ($i < $len && !ctype_space($s[$i]) && !in_array($s[$i], ['<', '>', '[', ']', '(', ')', '/'], true)) {
+            $i++;
+        }
+        $firstTok = substr($s, $start, $i - $start);
+
+        if (ctype_digit($firstTok)) {
+            $save = $i;
+            $this->skipPdfWs($s, $i, $len);
+            $gStart = $i;
+            while ($i < $len && ctype_digit($s[$i])) $i++;
+            $gTok = substr($s, $gStart, $i - $gStart);
+            $this->skipPdfWs($s, $i, $len);
+            if ($gTok !== '' && $i < $len && $s[$i] === 'R' && ($i + 1 >= $len || ctype_space($s[$i + 1]) || in_array($s[$i + 1], ['/', '>', ']', '<'], true))) {
+                $i++;
+                return substr($s, $start, $i - $start);
+            }
+            $i = $save;
+        }
+
+        return $firstTok;
+    }
+
+    /**
+     * Replace or insert a key inside the raw << ... >> dict string of an object.
+     */
+    protected function replaceDictEntry(string $rawObj, string $key, string $newValue): string
+    {
+        $entries = $this->parseFlatDict($rawObj);
+        $entries[$key] = $newValue;
+
+        $dictStr = "<<\n";
+        foreach ($entries as $k => $v) {
+            $dictStr .= "  /{$k} {$v}\n";
+        }
+        $dictStr .= ">>";
+        return $dictStr;
+    }
+
+    /**
+     * Merge our overlay /Font (/FHJP1, /FHJP2) and /XObject (/ImHJP) entries into an existing /Resources dict.
+     */
+    protected function mergeOverlayResources(string $rawRes, int $f1Id, int $f2Id, ?int $logoId): string
+    {
+        $entries = $this->parseFlatDict($rawRes);
+
+        // Merge /Font
+        $fontVal = $entries['Font'] ?? '<< >>';
+        if (preg_match('/^\s*(\d+)\s+\d+\s+R\s*$/', $fontVal, $fm)) {
+            $fontBody = $this->readRawObjectBody((int) $fm[1]);
+            $fontVal = $fontBody ?: '<< >>';
+        }
+        $fontEntries = $this->parseFlatDict($fontVal);
+        $fontEntries['FHJP1'] = "{$f1Id} 0 R";
+        $fontEntries['FHJP2'] = "{$f2Id} 0 R";
+        $newFont = '<<';
+        foreach ($fontEntries as $fk => $fv) {
+            $newFont .= " /{$fk} {$fv}";
+        }
+        $newFont .= ' >>';
+        $entries['Font'] = $newFont;
+
+        // Merge /XObject if logo is embedded
+        if ($logoId !== null) {
+            $xObjVal = $entries['XObject'] ?? '<< >>';
+            if (preg_match('/^\s*(\d+)\s+\d+\s+R\s*$/', $xObjVal, $xm)) {
+                $xBody = $this->readRawObjectBody((int) $xm[1]);
+                $xObjVal = $xBody ?: '<< >>';
+            }
+            $xEntries = $this->parseFlatDict($xObjVal);
+            $xEntries['ImHJP'] = "{$logoId} 0 R";
+            $newX = '<<';
+            foreach ($xEntries as $xk => $xv) {
+                $newX .= " /{$xk} {$xv}";
+            }
+            $newX .= ' >>';
+            $entries['XObject'] = $newX;
+        }
+
+        $out = "<<\n";
+        foreach ($entries as $k => $v) {
+            $out .= "  /{$k} {$v}\n";
+        }
+        $out .= ">>";
+        return $out;
+    }
+
+    /**
+     * Append all modified and newly created objects as a spec-compliant incremental update.
+     */
+    protected function appendIncrementalUpdate(array $newObjects, int $nextId): string
+    {
+        $out = $this->pdf;
+        if (!str_ends_with($out, "\n")) {
+            $out .= "\n";
+        }
+
+        ksort($newObjects);
+        $offsets = [];
+        foreach ($newObjects as $objId => $body) {
+            $offsets[$objId] = strlen($out);
+            $out .= "{$objId} 0 obj\n{$body}\nendobj\n";
+        }
+
+        $rootRef = $this->trailer['Root'];
+
+        if (!$this->usesXrefStream) {
+            $xrefPos = strlen($out);
+            $out .= "xref\n";
+            foreach ($this->groupContiguousIds(array_keys($offsets)) as [$start, $count]) {
+                $out .= "{$start} {$count}\n";
+                for ($id = $start; $id < $start + $count; $id++) {
+                    $out .= sprintf("%010d 00000 n \n", $offsets[$id]);
+                }
+            }
+            $out .= "trailer\n<< /Size {$nextId} /Root {$rootRef} /Prev {$this->lastXrefOffset} >>\n";
+            $out .= "startxref\n{$xrefPos}\n%%EOF\n";
+            return $out;
+        }
+
+        // Write PDF 1.5+ /Type /XRef stream incremental update
+        $xrefObjId = $nextId++;
+        $xrefPos = strlen($out);
+        $offsets[$xrefObjId] = $xrefPos;
+        ksort($offsets);
+
+        $indexArr = [];
+        $bin = '';
+        foreach ($this->groupContiguousIds(array_keys($offsets)) as [$start, $count]) {
+            $indexArr[] = $start;
+            $indexArr[] = $count;
+            for ($id = $start; $id < $start + $count; $id++) {
+                $bin .= pack('CNn', 1, $offsets[$id], 0);
+            }
+        }
+
+        $indexStr = implode(' ', $indexArr);
+        $xrefDict = "<< /Type /XRef /Size {$nextId} /Root {$rootRef} /Prev {$this->lastXrefOffset} /Index [{$indexStr}] /W [1 4 2] /Length " . strlen($bin) . " >>";
+        $out .= "{$xrefObjId} 0 obj\n{$xrefDict}\nstream\n{$bin}\nendstream\nendobj\n";
+        $out .= "startxref\n{$xrefPos}\n%%EOF\n";
+
+        return $out;
+    }
+
+    protected function groupContiguousIds(array $ids): array
+    {
+        sort($ids);
+        $groups = [];
+        $start = null;
+        $prev = null;
+        foreach ($ids as $id) {
+            if ($start === null) {
+                $start = $id;
+                $prev = $id;
+            } elseif ($id === $prev + 1) {
+                $prev = $id;
+            } else {
+                $groups[] = [$start, $prev - $start + 1];
+                $start = $id;
+                $prev = $id;
+            }
+        }
+        if ($start !== null) {
+            $groups[] = [$start, $prev - $start + 1];
+        }
+        return $groups;
+    }
+
+    // =========================================================================
+    // TEXT / FONT / LOGO HELPERS
+    // =========================================================================
+
+    protected function loadLogoJpeg(): ?array
+    {
+        try {
+            $candidates = [
+                public_path('images/logo.png'),
+                base_path('public/images/logo.png'),
+            ];
+            $logoPath = null;
+            foreach ($candidates as $lp) {
+                if ($lp && file_exists($lp) && is_readable($lp)) {
+                    $logoPath = $lp;
+                    break;
+                }
+            }
+            if ($logoPath && function_exists('imagecreatefromstring')) {
+                $raw = @file_get_contents($logoPath);
+                $im = $raw ? @imagecreatefromstring($raw) : false;
+                if ($im) {
+                    $w = imagesx($im);
+                    $h = imagesy($im);
+                    $canvas = imagecreatetruecolor($w, $h);
+                    $white = imagecolorallocate($canvas, 255, 255, 255);
+                    imagefilledrectangle($canvas, 0, 0, $w, $h, $white);
+                    imagecopy($canvas, $im, 0, 0, 0, 0, $w, $h);
+                    imagedestroy($im);
+                    ob_start();
+                    imagejpeg($canvas, null, 92);
+                    $jpgBytes = ob_get_clean();
+                    imagedestroy($canvas);
+                    if ($jpgBytes && str_starts_with($jpgBytes, "\xFF\xD8\xFF")) {
+                        return ['w' => $w, 'h' => $h, 'data' => $jpgBytes];
+                    }
+                }
+            }
+        } catch (\Throwable $e) {}
+        return null;
+    }
+
+    protected function pdfText(float $x, float $y, string $text, bool $bold, float $size, float $r, float $g, float $b): string
+    {
+        $font = $bold ? 'FHJP2' : 'FHJP1';
+        $clean = @iconv('UTF-8', 'windows-1252//TRANSLIT', $text);
+        if ($clean === false) {
+            $clean = @mb_convert_encoding($text, 'Windows-1252', 'UTF-8');
+        }
+        $clean = str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], (string) $clean);
+        return sprintf("BT /%s %.2F Tf %.3F %.3F %.3F rg %.2F %.2F Td (%s) Tj ET\n", $font, $size, $r, $g, $b, $x, $y, $clean);
+    }
+
+    protected function measureString(string $text, bool $bold, float $size): float
+    {
+        $clean = @iconv('UTF-8', 'windows-1252//TRANSLIT', $text) ?: $text;
+        $factor = $bold ? 0.51 : 0.46;
+        return strlen($clean) * ($size * $factor);
+    }
+
+    protected function wrapText(string $text, bool $bold, float $size, float $maxW): array
+    {
+        $words = preg_split('/\s+/u', trim($text), -1, PREG_SPLIT_NO_EMPTY);
+        if (empty($words)) return [''];
+        $lines = [];
+        $cur = '';
+        foreach ($words as $w) {
+            $cand = $cur === '' ? $w : ($cur . ' ' . $w);
+            if ($this->measureString($cand, $bold, $size) <= $maxW || $cur === '') {
+                $cur = $cand;
+            } else {
+                $lines[] = $cur;
+                $cur = $w;
+            }
+        }
+        if ($cur !== '') $lines[] = $cur;
+        return $lines;
+    }
+}
