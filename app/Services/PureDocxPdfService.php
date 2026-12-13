@@ -24,7 +24,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PureDocxPdfService
 {
-    protected const RENDERER_VERSION = 'pure_v9';
+    protected const RENDERER_VERSION = 'pure_v10';
 
     protected const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
     protected const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -218,13 +218,8 @@ class PureDocxPdfService
             $this->loadFooterPart($this->normalizeWordTarget($this->docRels[$footerRefId]['target']));
         }
 
-        // Ensure body margins clear header and footer cleanly
-        if ($this->headerData !== null) {
-            $this->mTop = max($this->mTop, $this->mHeader + $this->headerData['height'] + 10.0);
-        } else {
-            // Auto-reserve top space for Image 1 standard journal header
-            $this->mTop = max($this->mTop, $this->mHeader + 52.0);
-        }
+        // Body always starts directly below the standardized Image 1 header (~76pt from top, below the 70pt mask)
+        $this->mTop = 76.0;
         $this->mBottom = max($this->mBottom, $this->mFooter + 24.0);
 
         // Start Page 1
@@ -1304,6 +1299,16 @@ class PureDocxPdfService
         $maxW = $this->activeColumnWidth();
         $model = $this->buildParagraphModel($p, $rels, $maxW, false);
         if ($model === null) {
+            return;
+        }
+
+        // Skip leading blank/whitespace spacer paragraphs at the top of a column or page
+        if ($this->currentY >= ($this->colTopY - 1.0)
+            && trim($p->textContent) === ''
+            && empty($model['maxImageNaturalW'])
+            && empty($model['borders'])
+            && empty($model['shd'])
+        ) {
             return;
         }
 

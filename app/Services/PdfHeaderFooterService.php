@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v7';
+    protected const STAMPER_VERSION = 'stamp_v8';
 
     /**
      * Normalize any bi-monthly, quarterly, or abbreviated month string
@@ -232,22 +232,46 @@ class PdfHeaderFooterService
             // Expand /Contents (handling single ref, array of refs, or indirect array object)
             $contentRefs = $this->resolveContentStreamRefs((string) ($page['ContentsRaw'] ?? ''));
 
-            // Analyze original streams for legacy headers/footers AND exact q/Q graphics-state balance
+            // Analyze original streams for legacy headers/footers, excess top whitespace, and exact q/Q balance
             $analysis = $this->analyzePageStreams($contentRefs, $x0, $y0, $x1, $y1);
             $openQNeeded = max(1, 1 - $analysis['minQDepth']);
             $finalEndDepth = $openQNeeded + $analysis['endQDepth'];
             $closeQPrefix = str_repeat("Q\n", max(1, $finalEndDepth));
 
-            if (!isset($qWrapperCache[$openQNeeded])) {
-                $qId = $nextId++;
-                $qBody = str_repeat("q\n", $openQNeeded);
-                $newObjects[$qId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($qBody), $qBody);
-                $qWrapperCache[$openQNeeded] = $qId;
+            $shiftY = 0.0;
+            $bodyTopY = $analysis['bodyTopY'] ?? null;
+            if ($bodyTopY !== null && $bodyTopY < ($y1 - 98.0)) {
+                $shiftY = min(75.0, ($y1 - 82.0) - $bodyTopY);
+                if ($shiftY < 6.0) {
+                    $shiftY = 0.0;
+                }
             }
-            $pageQId = $qWrapperCache[$openQNeeded];
+
+            if ($shiftY > 0.0) {
+                $pageQId = $nextId++;
+                $qBody = str_repeat("q\n", $openQNeeded) . sprintf("1 0 0 1 0 %.2F cm\n", $shiftY);
+                $newObjects[$pageQId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($qBody), $qBody);
+            } else {
+                if (!isset($qWrapperCache[$openQNeeded])) {
+                    $qId = $nextId++;
+                    $qBody = str_repeat("q\n", $openQNeeded);
+                    $newObjects[$qId] = sprintf("<< /Length %d >>\nstream\n%s\nendstream", strlen($qBody), $qBody);
+                    $qWrapperCache[$openQNeeded] = $qId;
+                }
+                $pageQId = $qWrapperCache[$openQNeeded];
+            }
+
+            $effHeaderMaskBot = $analysis['headerMaskBottom'];
+            if ($shiftY > 0.0 && $effHeaderMaskBot !== null) {
+                $effHeaderMaskBot = min($y1 - 69.5, $effHeaderMaskBot + $shiftY);
+            }
+            $effFooterMaskTop = $analysis['footerMaskTop'];
+            if ($shiftY > 0.0) {
+                $effFooterMaskTop = max($y0 + 46.0, ($effFooterMaskTop ?? ($y0 + 46.0)) + $shiftY + 2.0);
+            }
 
             $overlayStream = "\n" . $closeQPrefix . "q\n"
-                . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoInfo, $analysis['headerMaskBottom'], $analysis['footerMaskTop'])
+                . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoInfo, $effHeaderMaskBot, $effFooterMaskTop, $shiftY > 0.0)
                 . "\nQ\n";
             $overlayId = $nextId++;
             $compressed = function_exists('gzcompress') ? @gzcompress($overlayStream, 9) : false;
@@ -301,7 +325,7 @@ class PdfHeaderFooterService
     // OVERLAY DRAWING (IMAGE 1 HEADER & IMAGE 2 FOOTER)
     // =========================================================================
 
-    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, ?array $logoInfo, ?float $dynamicMaskBottom = null, ?float $dynamicFooterMaskTop = null): string
+    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, ?array $logoInfo, ?float $dynamicMaskBottom = null, ?float $dynamicFooterMaskTop = null, bool $allowDeeperFooterMask = false): string
     {
         $out = '';
         $pageW = $x1 - $x0;
@@ -407,7 +431,8 @@ class PdfHeaderFooterService
 
         // 2. White-out full-width footer band (covers legacy Word/LibreOffice teal line + "HJPARAM Publication" text)
         $fMaskTop = $y0 + 46.0;
-        if ($dynamicFooterMaskTop !== null && $dynamicFooterMaskTop > $fMaskTop && $dynamicFooterMaskTop <= ($y0 + 70.0)) {
+        $maxFooterMaskTop = $allowDeeperFooterMask ? ($y0 + 135.0) : ($y0 + 70.0);
+        if ($dynamicFooterMaskTop !== null && $dynamicFooterMaskTop > $fMaskTop && $dynamicFooterMaskTop <= $maxFooterMaskTop) {
             $fMaskTop = $dynamicFooterMaskTop;
         }
         $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0, $y0, $pageW, $fMaskTop - $y0);
@@ -514,6 +539,7 @@ class PdfHeaderFooterService
         $lowestLegacyTextY = null;
         $safetyTopY = null;
         $highestFooterY = null;
+        $visualBodyEvents = [];
 
         $qDepth = 0;
         $minQDepth = 0;
@@ -571,6 +597,7 @@ class PdfHeaderFooterService
             $sx = 1.0;
             $isAccentStroke = false;
             $isAccentFill = false;
+            $isWhiteFill = false;
             $tmY = 0.0;
             $lastMoveX = null;
             $lastMoveY = null;
@@ -587,19 +614,19 @@ class PdfHeaderFooterService
                 if (preg_match('/^(?:q\s*)+$/', $line)) {
                     $countQ = substr_count($line, 'q');
                     for ($qi = 0; $qi < $countQ; $qi++) {
-                        $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill];
+                        $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill];
                     }
                     continue;
                 }
                 if (preg_match('/^(?:Q\s*)+$/', $line)) {
                     $countQ = substr_count($line, 'Q');
                     for ($qi = 0; $qi < $countQ && !empty($stack); $qi++) {
-                        [$sx, $sy, $ty, $isAccentStroke, $isAccentFill] = array_pop($stack);
+                        [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill] = array_pop($stack);
                     }
                     continue;
                 }
                 if (preg_match('/^q\b/', (string) $trimmedNoStr)) {
-                    $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill];
+                    $stack[] = [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill];
                 }
 
                 // CTM transform (a b c d e f cm)
@@ -625,6 +652,7 @@ class PdfHeaderFooterService
                     $r = (float) $rgm[1];
                     $g = (float) $rgm[2];
                     $b = (float) $rgm[3];
+                    $isWhiteFill = ($r >= 0.98 && $g >= 0.98 && $b >= 0.98);
                     $isAccentFill = ($b >= 0.35 && ($b > ($r + 0.15) || $g >= 0.45));
                 }
 
@@ -685,11 +713,24 @@ class PdfHeaderFooterService
                     $tmY += (float) $tdm[2];
                 }
 
-                // Check literal text strings inside header / footer zones
+                // Track non-white filled shapes (like RESEARCH ARTICLE green badge) for excess top-gap detection
+                if (!$isWhiteFill && preg_match('/(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+(-?\d*\.?\d+)\s+re\s+f\b/', $line, $rfm)) {
+                    $rfTop = ($sy * ((float) $rfm[2] + (float) $rfm[4])) + $ty;
+                    $rfW = abs($sx * (float) $rfm[3]);
+                    $rfH = abs($sy * (float) $rfm[4]);
+                    if ($rfW >= 20.0 && $rfH >= 6.0 && $rfTop <= ($y1 - 62.0) && $rfTop >= ($y1 - 210.0)) {
+                        $visualBodyEvents[] = ['y' => $rfTop, 'isRule' => false];
+                    }
+                }
+
+                // Check literal text strings inside header / footer / top body zones
                 if (strpos($line, '(') !== false && (strpos($line, 'Tj') !== false || strpos($line, 'TJ') !== false)) {
                     $pageY = $sy * $tmY + $ty;
                     if (preg_match_all('/\(([^()]*)\)/', $line, $sm)) {
                         $txt = strtolower(implode('', $sm[1]));
+                        if ($pageY <= ($y1 - 62.0) && $pageY >= ($y1 - 210.0) && trim($txt) !== '') {
+                            $visualBodyEvents[] = ['y' => $pageY, 'isRule' => false];
+                        }
                         if ($pageY <= $hZoneTop && $pageY >= $hZoneBot) {
                             if (strpos($txt, 'research article') !== false || strpos($txt, 'received:') !== false) {
                                 $safetyTopY = ($safetyTopY === null) ? $pageY : max($safetyTopY, $pageY);
@@ -720,7 +761,7 @@ class PdfHeaderFooterService
                 }
 
                 if (preg_match('/\bQ$/', (string) $trimmedNoStr) && !empty($stack)) {
-                    [$sx, $sy, $ty, $isAccentStroke, $isAccentFill] = array_pop($stack);
+                    [$sx, $sy, $ty, $isAccentStroke, $isAccentFill, $isWhiteFill] = array_pop($stack);
                 }
             }
         }
@@ -735,9 +776,18 @@ class PdfHeaderFooterService
             $headerBottom = max($headerBottom, $safetyTopY + 8.0);
         }
 
+        $maskBound = $headerBottom !== null ? min($y1 - 69.5, $headerBottom) : ($y1 - 69.5);
+        $bodyTopY = null;
+        foreach ($visualBodyEvents as $ev) {
+            if ($ev['y'] < ($maskBound - 1.0) && $ev['y'] >= ($y1 - 210.0)) {
+                $bodyTopY = ($bodyTopY === null) ? $ev['y'] : max($bodyTopY, $ev['y']);
+            }
+        }
+
         return [
             'headerMaskBottom' => $headerBottom,
             'footerMaskTop' => $highestFooterY,
+            'bodyTopY' => $bodyTopY,
             'minQDepth' => $minQDepth,
             'endQDepth' => $qDepth,
         ];
