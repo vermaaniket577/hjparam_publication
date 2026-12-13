@@ -659,9 +659,11 @@ class PureDocxPdfService
         $xRight = $this->pageW - $this->mRight;
         $topY = $this->pageH - $this->mHeader;
 
-        // Embed shield logo from public/images/logo.png
+        // Embed crisp HD shield logo (with fallback to legacy logo.png)
         $logoKey = null;
         $logoCandidates = [
+            public_path('images/logo-hd.png'),
+            base_path('public/images/logo-hd.png'),
             public_path('images/logo.png'),
             base_path('public/images/logo.png'),
         ];
@@ -674,7 +676,7 @@ class PureDocxPdfService
 
         $textLeftX = $xLeft;
         if ($logoKey) {
-            $logoW = 24.0;
+            $logoW = 23.45;
             $logoH = 28.0;
             $this->append(sprintf("q %.2F 0 0 %.2F %.2F %.2F cm /%s Do Q", $logoW, $logoH, $xLeft, $topY - $logoH, $logoKey));
             $textLeftX = $xLeft + 30.0;

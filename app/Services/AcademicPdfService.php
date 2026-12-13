@@ -701,6 +701,8 @@ class AcademicPdfService
         }
         try {
             $candidates = [
+                public_path('images/logo-hd.png'),
+                base_path('public/images/logo-hd.png'),
                 public_path('images/logo.png'),
                 base_path('public/images/logo.png'),
             ];

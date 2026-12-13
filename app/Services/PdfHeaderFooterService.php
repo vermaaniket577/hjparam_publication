@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v2';
+    protected const STAMPER_VERSION = 'stamp_v3';
 
     protected string $pdf = '';
     protected array $xref = [];
@@ -173,7 +173,7 @@ class PdfHeaderFooterService
                 continue;
             }
 
-            $overlayStream = "\nQ\nq\n" . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoId !== null) . "\nQ\n";
+            $overlayStream = "\nQ\nq\n" . $this->buildOverlayStream($x0, $y0, $x1, $y1, $pageNum, $totalPages, $meta, $logoInfo) . "\nQ\n";
             $overlayId = $nextId++;
             $compressed = function_exists('gzcompress') ? @gzcompress($overlayStream, 9) : false;
             if ($compressed !== false && strlen($compressed) < strlen($overlayStream)) {
@@ -230,7 +230,7 @@ class PdfHeaderFooterService
     // OVERLAY DRAWING (IMAGE 1 HEADER & IMAGE 2 FOOTER)
     // =========================================================================
 
-    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, bool $hasLogo): string
+    protected function buildOverlayStream(float $x0, float $y0, float $x1, float $y1, int $pageNum, int $totalPages, array $meta, ?array $logoInfo): string
     {
         $out = '';
         $pageW = $x1 - $x0;
@@ -240,18 +240,17 @@ class PdfHeaderFooterService
         $xRight = $x1 - $marginR;
 
         // 1. White-out header band so old "HJPARAM Publication" or placeholders are cleanly covered
-        // Header bottom rule sits around y1 - 68.5; body / RESEARCH ARTICLE bar sits at <= y1 - 75
         $maskTop = $y1;
         $maskBottom = $y1 - 69.5;
-        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 20.0, $maskBottom, $pageW - 40.0, $maskTop - $maskBottom);
+        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 10.0, $maskBottom, $pageW - 20.0, $maskTop - $maskBottom);
 
-        $topY = $y1 - 21.0;
+        $topY = $y1 - 19.0;
         $textLeftX = $xLeft;
-        if ($hasLogo) {
-            $logoW = 24.0;
-            $logoH = 28.0;
-            $out .= sprintf("q %.2F 0 0 %.2F %.2F %.2F cm /ImHJP Do Q\n", $logoW, $logoH, $xLeft, $topY - $logoH);
-            $textLeftX = $xLeft + 30.0;
+        if ($logoInfo && !empty($logoInfo['w']) && !empty($logoInfo['h'])) {
+            $logoH = 30.0;
+            $logoW = $logoH * ($logoInfo['w'] / $logoInfo['h']);
+            $out .= sprintf("q %.2F 0 0 %.2F %.2F %.2F cm /ImHJP Do Q\n", $logoW, $logoH, $xLeft, $topY - $logoH - 1.0);
+            $textLeftX = $xLeft + $logoW + 7.0;
         }
 
         $journalTitle = $meta['journal_title'] ?? 'HJPARAM International Journal';
@@ -268,22 +267,26 @@ class PdfHeaderFooterService
         $volLine = "Vol. {$vol}, Issue {$iss} ({$monthYear}), pp. {$pagesRange}";
         $doiLine = 'DOI: ' . (!empty($meta['doi']) ? $meta['doi'] : '10.XXXXX/hjparam.XXXX');
 
-        // Right-aligned metadata block
-        $rSize = 7.5;
+        // Right-aligned ISSN & Vol lines (never allow a long DOI to squeeze the journal title!)
+        $rSize = 7.2;
         $w1 = $this->measureString($issnText, false, $rSize);
         $w2 = $this->measureString($volLine, false, $rSize);
-        $w3 = $this->measureString($doiLine, false, $rSize);
-        $rightBlockW = max($w1, $w2, $w3, 130.0);
+        $rightColW = max($w1, $w2, 138.0);
 
-        $out .= $this->pdfText($xRight - $w1, $topY - 7.5, $issnText, false, $rSize, 0.333, 0.333, 0.333);
-        $out .= $this->pdfText($xRight - $w2, $topY - 17.0, $volLine, false, $rSize, 0.333, 0.333, 0.333);
-        $out .= $this->pdfText($xRight - $w3, $topY - 26.5, $doiLine, false, $rSize, 0.333, 0.333, 0.333);
+        $out .= $this->pdfText($xRight - $w1, $topY - 8.0, $issnText, false, $rSize, 0.333, 0.333, 0.333);
+        $out .= $this->pdfText($xRight - $w2, $topY - 17.5, $volLine, false, $rSize, 0.333, 0.333, 0.333);
 
-        // Left: Complete Journal Name (wrap cleanly if very long)
-        $leftMaxW = max(120.0, ($xRight - $rightBlockW - 10.0) - $textLeftX);
+        // Left: Complete Journal Name (auto-sized/wrapped so full name fits cleanly without colliding)
+        $leftMaxW = max(180.0, ($xRight - $rightColW - 10.0) - $textLeftX);
         $titleSize = 10.0;
+        if ($this->measureString($journalTitle, true, $titleSize) > $leftMaxW) {
+            $scaled = ($leftMaxW / $this->measureString($journalTitle, true, $titleSize)) * $titleSize;
+            if ($scaled >= 8.5) {
+                $titleSize = $scaled;
+            }
+        }
         $titleLines = $this->wrapText($journalTitle, true, $titleSize, $leftMaxW);
-        $titleY = $topY - 10.0;
+        $titleY = $topY - 11.5;
         if (count($titleLines) > 1) {
             $titleY = $topY - 8.5;
         }
@@ -292,15 +295,39 @@ class PdfHeaderFooterService
         }
 
         // Subtitle: green HJPARAM + gray Intellectual Services & Technology | Open Access | Peer Reviewed
-        $subY = $titleY - ((min(2, count($titleLines)) - 1) * 11.5) - 11.5;
+        $subSize = 7.2;
+        $subY = $titleY - ((min(2, count($titleLines)) - 1) * 11.5) - 11.0;
         $pGreen = 'HJPARAM';
         $pGray = ' Intellectual Services & Technology | Open Access | Peer Reviewed';
-        $gw = $this->measureString($pGreen, true, 7.2);
-        $out .= $this->pdfText($textLeftX, $subY, $pGreen, true, 7.2, 0.353, 0.620, 0.227);
-        $out .= $this->pdfText($textLeftX + $gw, $subY, $pGray, false, 7.2, 0.333, 0.333, 0.333);
+        $gw = $this->measureString($pGreen, true, $subSize);
+        $subGrayW = $this->measureString($pGray, false, $subSize);
+        $out .= $this->pdfText($textLeftX, $subY, $pGreen, true, $subSize, 0.353, 0.620, 0.227);
+        $out .= $this->pdfText($textLeftX + $gw, $subY, $pGray, false, $subSize, 0.333, 0.333, 0.333);
+
+        // DOI placement: right-aligned on line 3 if it fits without touching the subtitle;
+        // otherwise placed cleanly on its own right-aligned line right above the blue divider rule.
+        $subRightEdge = $textLeftX + $gw + $subGrayW;
+        $doiAvailW = ($xRight - $subRightEdge) - 10.0;
+        $doiW = $this->measureString($doiLine, false, $rSize);
+
+        if ($doiW <= $doiAvailW) {
+            $out .= $this->pdfText($xRight - $doiW, $topY - 27.0, $doiLine, false, $rSize, 0.333, 0.333, 0.333);
+            $ruleY = min($topY - 35.0, $subY - 7.5);
+        } else {
+            // Long DOI: render right-aligned neatly below the subtitle line so zero overlap ever happens
+            $doiSize = 6.3;
+            $fullHeaderW = $xRight - $textLeftX;
+            $rawDoiW = $this->measureString($doiLine, false, $doiSize);
+            if ($rawDoiW > $fullHeaderW) {
+                $doiSize = max(5.0, ($fullHeaderW / $rawDoiW) * $doiSize);
+                $rawDoiW = $this->measureString($doiLine, false, $doiSize);
+            }
+            $doiY = $subY - 9.0;
+            $out .= $this->pdfText($xRight - $rawDoiW, $doiY, $doiLine, false, $doiSize, 0.333, 0.333, 0.333);
+            $ruleY = $doiY - 5.5;
+        }
 
         // Clean blue divider rule (Image 1)
-        $ruleY = min($topY - 34.0, $subY - 7.5);
         $out .= sprintf("1.50 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $ruleY, $xRight, $ruleY);
 
         // 2. White-out full footer band (covers legacy Word/LibreOffice teal line + "HJPARAM Publication" text)
@@ -993,6 +1020,10 @@ class PdfHeaderFooterService
     {
         try {
             $candidates = [
+                public_path('images/logo-hd.png'),
+                base_path('public/images/logo-hd.png'),
+                public_path('images/favicon.png'),
+                base_path('public/images/favicon.png'),
                 public_path('images/logo.png'),
                 base_path('public/images/logo.png'),
             ];
@@ -1010,12 +1041,13 @@ class PdfHeaderFooterService
                     $w = imagesx($im);
                     $h = imagesy($im);
                     $canvas = imagecreatetruecolor($w, $h);
+                    imagealphablending($canvas, true);
                     $white = imagecolorallocate($canvas, 255, 255, 255);
                     imagefilledrectangle($canvas, 0, 0, $w, $h, $white);
-                    imagecopy($canvas, $im, 0, 0, 0, 0, $w, $h);
+                    imagecopyresampled($canvas, $im, 0, 0, 0, 0, $w, $h, $w, $h);
                     imagedestroy($im);
                     ob_start();
-                    imagejpeg($canvas, null, 92);
+                    imagejpeg($canvas, null, 94);
                     $jpgBytes = ob_get_clean();
                     imagedestroy($canvas);
                     if ($jpgBytes && str_starts_with($jpgBytes, "\xFF\xD8\xFF")) {
@@ -1040,9 +1072,35 @@ class PdfHeaderFooterService
 
     protected function measureString(string $text, bool $bold, float $size): float
     {
-        $clean = @iconv('UTF-8', 'windows-1252//TRANSLIT', $text) ?: $text;
-        $factor = $bold ? 0.51 : 0.46;
-        return strlen($clean) * ($size * $factor);
+        static $helv = [
+            ' '=>278,'!'=>278,'"'=>355,'#'=>556,'$'=>556,'%'=>889,'&'=>667,'\''=>191,'('=>333,')'=>333,'*'=>389,'+'=>584,','=>278,'-'=>333,'.'=>278,'/'=>278,
+            '0'=>556,'1'=>556,'2'=>556,'3'=>556,'4'=>556,'5'=>556,'6'=>556,'7'=>556,'8'=>556,'9'=>556,':'=>278,';'=>278,'<'=>584,'='=>584,'>'=>584,'?'=>556,'@'=>1015,
+            'A'=>667,'B'=>667,'C'=>722,'D'=>722,'E'=>667,'F'=>611,'G'=>778,'H'=>722,'I'=>278,'J'=>500,'K'=>667,'L'=>556,'M'=>833,'N'=>722,'O'=>778,'P'=>667,'Q'=>778,'R'=>722,'S'=>667,'T'=>611,'U'=>722,'V'=>667,'W'=>944,'X'=>667,'Y'=>667,'Z'=>611,
+            '['=>278,'\\'=>278,']'=>278,'^'=>469,'_'=>556,'`'=>333,
+            'a'=>556,'b'=>556,'c'=>500,'d'=>556,'e'=>556,'f'=>278,'g'=>556,'h'=>556,'i'=>222,'j'=>222,'k'=>500,'l'=>222,'m'=>833,'n'=>556,'o'=>556,'p'=>556,'q'=>556,'r'=>333,'s'=>500,'t'=>278,'u'=>556,'v'=>500,'w'=>722,'x'=>500,'y'=>500,'z'=>500,
+            '{'=>334,'|'=>260,'}'=>334,'~'=>584,
+        ];
+        static $helvBold = [
+            ' '=>278,'!'=>333,'"'=>474,'#'=>556,'$'=>556,'%'=>889,'&'=>722,'\''=>238,'('=>333,')'=>333,'*'=>389,'+'=>584,','=>278,'-'=>333,'.'=>278,'/'=>278,
+            '0'=>556,'1'=>556,'2'=>556,'3'=>556,'4'=>556,'5'=>556,'6'=>556,'7'=>556,'8'=>556,'9'=>556,':'=>333,';'=>333,'<'=>584,'='=>584,'>'=>584,'?'=>611,'@'=>975,
+            'A'=>722,'B'=>722,'C'=>722,'D'=>722,'E'=>667,'F'=>611,'G'=>778,'H'=>722,'I'=>278,'J'=>556,'K'=>722,'L'=>611,'M'=>833,'N'=>722,'O'=>778,'P'=>667,'Q'=>778,'R'=>722,'S'=>667,'T'=>611,'U'=>722,'V'=>667,'W'=>944,'X'=>667,'Y'=>667,'Z'=>611,
+            '['=>333,'\\'=>278,']'=>333,'^'=>584,'_'=>556,'`'=>333,
+            'a'=>556,'b'=>611,'c'=>556,'d'=>611,'e'=>556,'f'=>333,'g'=>611,'h'=>611,'i'=>278,'j'=>278,'k'=>556,'l'=>278,'m'=>889,'n'=>611,'o'=>611,'p'=>611,'q'=>611,'r'=>389,'s'=>556,'t'=>333,'u'=>611,'v'=>556,'w'=>778,'x'=>556,'y'=>556,'z'=>500,
+            '{'=>389,'|'=>280,'}'=>389,'~'=>584,
+        ];
+
+        $clean = @iconv('UTF-8', 'windows-1252//TRANSLIT', $text);
+        if ($clean === false) {
+            $clean = $text;
+        }
+        $tbl = $bold ? $helvBold : $helv;
+        $units = 0;
+        $len = strlen($clean);
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $clean[$i];
+            $units += $tbl[$ch] ?? 556;
+        }
+        return ($units / 1000.0) * $size;
     }
 
     protected function wrapText(string $text, bool $bold, float $size, float $maxW): array
