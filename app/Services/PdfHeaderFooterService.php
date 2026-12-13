@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Log;
  */
 class PdfHeaderFooterService
 {
-    protected const STAMPER_VERSION = 'stamp_v1';
+    protected const STAMPER_VERSION = 'stamp_v2';
 
     protected string $pdf = '';
     protected array $xref = [];
@@ -303,13 +303,13 @@ class PdfHeaderFooterService
         $ruleY = min($topY - 34.0, $subY - 7.5);
         $out .= sprintf("1.50 w 0.106 0.373 0.659 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $ruleY, $xRight, $ruleY);
 
-        // 2. White-out footer band and draw Image 2 Footer
-        $fMaskTop = $y0 + 39.0;
-        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 20.0, $y0, $pageW - 40.0, $fMaskTop - $y0);
+        // 2. White-out full footer band (covers legacy Word/LibreOffice teal line + "HJPARAM Publication" text)
+        $fMaskTop = $y0 + 46.0;
+        $out .= sprintf("1.000 1.000 1.000 rg %.2F %.2F %.2F %.2F re f\n", $x0 + 10.0, $y0, $pageW - 20.0, $fMaskTop - $y0);
 
         $fy = $y0 + 22.0;
-        $fSize = 7.5;
-        $out .= sprintf("0.60 w 0.153 0.659 0.643 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $fy + 11.0, $xRight, $fy + 11.0);
+        $fSize = 7.2;
+        $out .= sprintf("0.60 w 0.153 0.659 0.643 RG %.2F %.2F m %.2F %.2F l S\n", $xLeft, $fy + 11.5, $xRight, $fy + 11.5);
 
         $leftUrl = 'https://hjparam.com';
         $out .= $this->pdfText($xLeft, $fy, $leftUrl, false, $fSize, 0.106, 0.373, 0.659);
