@@ -244,41 +244,82 @@
                         @else
                             <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                                 @foreach($volume->issues as $issue)
-                                    <div class="p-3.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 hover:bg-white hover:shadow-sm transition flex items-center justify-between gap-2">
-                                        <div>
-                                            <div class="flex items-center gap-2">
-                                                <a href="{{ route('journals.issue', [$journal->slug, $volume->volume_number, $issue->issue_number]) }}" target="_blank"
-                                                    class="font-bold text-sm text-blue-700 hover:underline flex items-center gap-1">
-                                                    Issue {{ $issue->issue_number }}
-                                                    <svg class="w-3 h-3 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
-                                                </a>
-                                                @if($issue->is_published)
-                                                    <span class="w-2 h-2 rounded-full bg-emerald-500" title="Published"></span>
-                                                @else
-                                                    <span class="w-2 h-2 rounded-full bg-gray-400" title="Draft"></span>
+                                    <div x-data="{ editIssueOpen: false }" class="rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 hover:bg-white hover:shadow-sm transition overflow-hidden" :class="editIssueOpen ? 'sm:col-span-2 md:col-span-3 bg-white shadow-sm' : ''">
+                                        <div class="p-3.5 flex items-center justify-between gap-2">
+                                            <div>
+                                                <div class="flex items-center gap-2">
+                                                    <a href="{{ route('journals.issue', [$journal->slug, $volume->volume_number, $issue->issue_number]) }}" target="_blank"
+                                                        class="font-bold text-sm text-blue-700 hover:underline flex items-center gap-1">
+                                                        Issue {{ $issue->issue_number }}
+                                                        <svg class="w-3 h-3 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
+                                                    </a>
+                                                    @if($issue->is_published)
+                                                        <span class="w-2 h-2 rounded-full bg-emerald-500" title="Published"></span>
+                                                    @else
+                                                        <span class="w-2 h-2 rounded-full bg-gray-400" title="Draft"></span>
+                                                    @endif
+                                                </div>
+                                                @if($issue->special_issue_title)
+                                                    <p class="text-[11px] font-medium text-purple-700 truncate max-w-[180px]" title="{{ $issue->special_issue_title }}">
+                                                        ★ {{ $issue->special_issue_title }}
+                                                    </p>
                                                 @endif
+                                                <div class="text-[10px] text-gray-400 mt-1 flex items-center gap-2">
+                                                    @if($issue->publication_date)
+                                                        <span>{{ \Carbon\Carbon::parse($issue->publication_date)->format('M Y') }}</span>
+                                                    @endif
+                                                    <span>{{ (int)($issue->articles_count ?? 0) }} {{ Str::plural('article', (int)($issue->articles_count ?? 0)) }}</span>
+                                                </div>
                                             </div>
-                                            @if($issue->special_issue_title)
-                                                <p class="text-[11px] font-medium text-purple-700 truncate max-w-[180px]" title="{{ $issue->special_issue_title }}">
-                                                    ★ {{ $issue->special_issue_title }}
-                                                </p>
-                                            @endif
-                                            <div class="text-[10px] text-gray-400 mt-1 flex items-center gap-2">
-                                                @if($issue->publication_date)
-                                                    <span>{{ \Carbon\Carbon::parse($issue->publication_date)->format('M Y') }}</span>
-                                                @endif
-                                                <span>{{ (int)($issue->articles_count ?? 0) }} {{ Str::plural('article', (int)($issue->articles_count ?? 0)) }}</span>
+
+                                            <div class="flex items-center gap-1">
+                                                <button type="button" @click="editIssueOpen = !editIssueOpen"
+                                                    class="p-1.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-md transition"
+                                                    :title="editIssueOpen ? 'Close Edit' : 'Edit Issue'">
+                                                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
+                                                </button>
+                                                <form action="{{ route('admin.volumes.issues.destroy', [$volume, $issue]) }}" method="POST"
+                                                    onsubmit="return confirm('Delete Issue {{ $issue->issue_number }} from Volume {{ $volume->volume_number }}?');">
+                                                    @csrf
+                                                    @method('DELETE')
+                                                    <button type="submit" class="p-1.5 text-gray-300 hover:text-red-500 rounded-md transition" title="Delete Issue">
+                                                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                                                    </button>
+                                                </form>
                                             </div>
                                         </div>
 
-                                        <form action="{{ route('admin.volumes.issues.destroy', [$volume, $issue]) }}" method="POST"
-                                            onsubmit="return confirm('Delete Issue {{ $issue->issue_number }} from Volume {{ $volume->volume_number }}?');">
-                                            @csrf
-                                            @method('DELETE')
-                                            <button type="submit" class="p-1.5 text-gray-300 hover:text-red-500 rounded-md transition" title="Delete Issue">
-                                                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
-                                            </button>
-                                        </form>
+                                        <!-- Inline Edit Issue Form -->
+                                        <div x-show="editIssueOpen" x-transition class="p-4 bg-blue-50/40 border-t border-blue-100">
+                                            <form action="{{ route('admin.volumes.issues.update', [$volume, $issue]) }}" method="POST" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 items-end">
+                                                @csrf
+                                                @method('PUT')
+                                                <div>
+                                                    <label class="block text-[11px] font-bold text-gray-600 mb-1">Issue Number <span class="text-red-500">*</span></label>
+                                                    <input type="text" name="issue_number" value="{{ $issue->issue_number }}" required
+                                                        class="w-full px-3 py-2 rounded-lg bg-white border border-gray-200 text-xs font-semibold text-gray-800">
+                                                </div>
+                                                <div>
+                                                    <label class="block text-[11px] font-bold text-gray-600 mb-1">Publication Date</label>
+                                                    <input type="date" name="publication_date" value="{{ $issue->publication_date ? \Carbon\Carbon::parse($issue->publication_date)->format('Y-m-d') : '' }}"
+                                                        class="w-full px-3 py-2 rounded-lg bg-white border border-gray-200 text-xs font-semibold text-gray-800">
+                                                </div>
+                                                <div>
+                                                    <label class="block text-[11px] font-bold text-gray-600 mb-1">Special Issue Title (Optional)</label>
+                                                    <input type="text" name="special_issue_title" value="{{ $issue->special_issue_title }}" placeholder="e.g. AI in Healthcare"
+                                                        class="w-full px-3 py-2 rounded-lg bg-white border border-gray-200 text-xs font-semibold text-gray-800">
+                                                </div>
+                                                <div class="flex items-center gap-2">
+                                                    <label class="flex items-center gap-1.5 cursor-pointer text-xs font-medium text-gray-700">
+                                                        <input type="checkbox" name="is_published" value="1" {{ $issue->is_published ? 'checked' : '' }} class="w-3.5 h-3.5 text-blue-600 rounded border-gray-300">
+                                                        <span>Publish</span>
+                                                    </label>
+                                                    <button type="submit" class="flex-1 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-lg text-xs transition">
+                                                        Update
+                                                    </button>
+                                                </div>
+                                            </form>
+                                        </div>
                                     </div>
                                 @endforeach
                             </div>

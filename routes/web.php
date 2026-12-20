@@ -235,6 +235,7 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     Route::put('journals/{journal}/volumes/{volume}', [\App\Http\Controllers\Admin\VolumeController::class, 'update'])->name('journals.volumes.update');
     Route::delete('journals/{journal}/volumes/{volume}', [\App\Http\Controllers\Admin\VolumeController::class, 'destroy'])->name('journals.volumes.destroy');
     Route::post('volumes/{volume}/issues', [\App\Http\Controllers\Admin\VolumeController::class, 'storeIssue'])->name('volumes.issues.store');
+    Route::put('volumes/{volume}/issues/{issue}', [\App\Http\Controllers\Admin\VolumeController::class, 'updateIssue'])->name('volumes.issues.update');
     Route::delete('volumes/{volume}/issues/{issue}', [\App\Http\Controllers\Admin\VolumeController::class, 'destroyIssue'])->name('volumes.issues.destroy');
 
     // Journal Editorial Team & Responsibilities Management

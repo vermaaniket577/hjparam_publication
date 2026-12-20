@@ -132,6 +132,27 @@ class VolumeController extends Controller
     }
 
     /**
+     * Update an existing issue's number, publication date, special issue title, or publish state.
+     */
+    public function updateIssue(Request $request, Volume $volume, Issue $issue)
+    {
+        if ((int) $issue->volume_id !== (int) $volume->id) {
+            abort(404);
+        }
+
+        $validated = $request->validate([
+            'issue_number' => 'required|string|max:50',
+            'publication_date' => 'nullable|date',
+            'special_issue_title' => 'nullable|string|max:255',
+        ]);
+
+        $validated['is_published'] = $request->has('is_published');
+        $issue->update($validated);
+
+        return back()->with('success', "Issue {$validated['issue_number']} in Volume {$volume->volume_number} updated successfully.");
+    }
+
+    /**
      * Delete an issue.
      */
     public function destroyIssue(Volume $volume, Issue $issue)
