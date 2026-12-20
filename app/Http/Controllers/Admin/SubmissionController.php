@@ -57,6 +57,26 @@ class SubmissionController extends Controller
     {
         $query = Submission::with(['user', 'journal', 'conference', 'editor', 'article.journal', 'article.authors']);
 
+        if ($request->filled('search')) {
+            $search = trim($request->input('search'));
+            $query->where(function ($q) use ($search) {
+                $q->where('title', 'like', "%{$search}%")
+                  ->orWhere('authors_data', 'like', "%{$search}%")
+                  ->orWhere('scholars_data', 'like', "%{$search}%")
+                  ->orWhereHas('user', function ($uq) use ($search) {
+                      $uq->where('name', 'like', "%{$search}%")
+                         ->orWhere('email', 'like', "%{$search}%");
+                  })
+                  ->orWhereHas('article.authors', function ($aq) use ($search) {
+                      $aq->where('name', 'like', "%{$search}%");
+                  });
+
+                if (ctype_digit(ltrim($search, '#'))) {
+                    $q->orWhere('id', (int) ltrim($search, '#'));
+                }
+            });
+        }
+
         if ($request->filled('status')) {
             $query->where('status', $request->status);
         }
@@ -73,7 +93,7 @@ class SubmissionController extends Controller
             $query->where('journal_id', $request->journal_id);
         }
 
-        $submissions = $query->orderBy('created_at', 'desc')->paginate(15);
+        $submissions = $query->orderBy('created_at', 'desc')->paginate(15)->withQueryString();
         $conferences = \App\Models\Conference::orderBy('title')->get();
 
         return view('admin.submissions.index', compact('submissions', 'conferences'));
