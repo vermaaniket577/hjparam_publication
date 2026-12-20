@@ -12,6 +12,43 @@
                 New Journal</a>
         </div>
 
+        <!-- Search & Filter Bar -->
+        <div class="px-6 py-3 bg-gray-50 border-b border-gray-200">
+            <form method="GET" action="{{ route('admin.journals.index') }}" class="flex flex-wrap items-center gap-3">
+                <div class="relative flex-1 min-w-[220px]">
+                    <svg class="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z"/>
+                    </svg>
+                    <input type="text" name="search" value="{{ request('search') }}"
+                        placeholder="Search by title, slug, ISSN, or subject..."
+                        class="w-full pl-9 pr-3 py-2 text-sm border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                </div>
+
+                <select name="status"
+                    class="py-2 px-3 text-sm border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                    <option value="">All Status</option>
+                    <option value="active" {{ request('status') === 'active' ? 'selected' : '' }}>Active</option>
+                    <option value="inactive" {{ request('status') === 'inactive' ? 'selected' : '' }}>Inactive</option>
+                </select>
+
+                <button type="submit"
+                    class="px-4 py-2 bg-gray-800 text-white text-sm font-medium rounded-md hover:bg-gray-900 transition">
+                    Filter
+                </button>
+
+                @if(request()->filled('search') || request()->filled('status'))
+                    <a href="{{ route('admin.journals.index') }}"
+                        class="px-3 py-2 text-sm font-medium text-gray-600 hover:text-gray-900 bg-white border border-gray-300 rounded-md hover:bg-gray-100 transition">
+                        Clear
+                    </a>
+                @endif
+
+                <span class="text-xs text-gray-500 ml-auto">
+                    {{ $journals->total() }} {{ Str::plural('journal', $journals->total()) }} found
+                </span>
+            </form>
+        </div>
+
         <div class="overflow-x-auto">
             <table class="min-w-full divide-y divide-gray-200">
                 <thead class="bg-gray-50">
@@ -28,7 +65,7 @@
                     </tr>
                 </thead>
                 <tbody class="bg-white divide-y divide-gray-200">
-                    @foreach($journals as $journal)
+                    @forelse($journals as $journal)
                         <tr>
                             <td class="px-6 py-4">
                                 <div class="text-sm font-medium text-gray-900">{{ $journal->title }}</div>
@@ -71,7 +108,16 @@
                                 </form>
                             </td>
                         </tr>
-                    @endforeach
+                    @empty
+                        <tr>
+                            <td colspan="5" class="px-6 py-10 text-center text-sm text-gray-500">
+                                No journals found{{ request()->filled('search') || request()->filled('status') ? ' matching your filter' : '' }}.
+                                @if(request()->filled('search') || request()->filled('status'))
+                                    <a href="{{ route('admin.journals.index') }}" class="text-blue-600 hover:underline font-medium ml-1">Clear filter</a>
+                                @endif
+                            </td>
+                        </tr>
+                    @endforelse
                 </tbody>
             </table>
         </div>
