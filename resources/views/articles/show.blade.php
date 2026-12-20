@@ -78,17 +78,6 @@
                                 {{ $article->issue?->volume?->volume_number ?? '1' }}, No. {{ $article->issue?->issue_number ?? '1' }}
                                 ({{ $registryYear }}), pp. {{ $article->formatted_pages }}</span>
                         </div>
-                        <div>
-                            <span
-                                class="block text-[9px] font-black uppercase tracking-widest text-slate-400 mb-1">Chronology</span>
-                            @php
-                                $receivedDate = !empty($article->submitted_at) ? \Carbon\Carbon::parse($article->submitted_at)->format('M d, Y') : (!empty($article->created_at) ? \Carbon\Carbon::parse($article->created_at)->format('M d, Y') : now()->format('M d, Y'));
-                                $publishedDate = !empty($article->published_at) ? \Carbon\Carbon::parse($article->published_at)->format('M d, Y') : now()->format('M d, Y');
-                            @endphp
-                            <span class="text-sm font-bold text-slate-700">Received:
-                                {{ $receivedDate }} | Published:
-                                {{ $publishedDate }}</span>
-                        </div>
                     </div>
                 </div>
             </div>
